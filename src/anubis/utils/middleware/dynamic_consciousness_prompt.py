@@ -169,7 +169,7 @@ class DynamicConsciousnessPrompt(AgentMiddleware):
         # The fixed text is sent as the system message, byte for byte the same
         # on every turn for one avatar and audience, and this turn's status
         # blocks and ROLE go in a second system message beside the person's
-        # newest words. gpt-5.6-luna keeps a prompt cache only at message
+        # newest words. gpt-6-luna keeps a prompt cache only at message
         # boundaries: with the per-turn text inside the one system message,
         # every reply wrote the whole prompt into the cache (billed above the
         # plain input rate) and read none of it back.

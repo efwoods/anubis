@@ -322,7 +322,7 @@ def test_the_system_prompt_never_gives_the_user_the_avatar_appearance():
 
 
 # An act_in_minecraft argument object written into the reply text. The dev API
-# streamed this reply at 2026-10-04T01:50:03Z (gpt-5.6-luna); the JSON reached
+# streamed this reply at 2026-10-04T01:50:03Z (gpt-6-luna); the JSON reached
 # Minecraft chat as speech.
 INLINE_ACT_REPLY = '{"commands":[{"name":"follow","arguments":[]}]} I’m coming, Marshall.'
 

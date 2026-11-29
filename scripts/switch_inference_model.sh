@@ -9,7 +9,7 @@
 # host.docker.internal, which does not resolve on the host).
 #
 # Usage:
-#   ./scripts/switch_inference_model.sh --model gpt-5.6-luna \
+#   ./scripts/switch_inference_model.sh --model gpt-6-luna \
 #       --model-provider OPEN_AI \
 #       --model-prompt-cost 0.0000002 --model-completion-cost 0.0000012
 #
@@ -22,7 +22,7 @@
 #
 #   # Also recreate the API container afterwards so it loads the rewritten env
 #   # (compose reads env_file only when a container is CREATED):
-#   ./scripts/switch_inference_model.sh --recreate --model gpt-5.6-luna ...
+#   ./scripts/switch_inference_model.sh --recreate --model gpt-6-luna ...
 #
 # Every argument other than --recreate is passed straight through to
 # scripts/retrain_chatgpt_baseline.py (run it with --help for the full list).

@@ -84,7 +84,7 @@ def test_meta_unbound_client_is_bare_chat_openai(monkeypatch):
 def test_open_ai_unbound_client_is_bare_chat_openai_in_dev(monkeypatch):
     monkeypatch.setenv("DEV", "TRUE")
     monkeypatch.setenv("MODEL_PROVIDER", "OPEN_AI")
-    monkeypatch.setenv("MODEL", "gpt-5.6-luna")
+    monkeypatch.setenv("MODEL", "gpt-6-luna")
     monkeypatch.setenv("LLM_PROVIDER_API_KEY", "sk-test")
     monkeypatch.setenv("LLM_PROVIDER_BASE_URL", "https://api.openai.com/v1")
     monkeypatch.setattr("langchain_openai.ChatOpenAI", _FakeChatOpenAI)
@@ -113,7 +113,7 @@ def test_vendor_key_is_refused_is_not_empty_funds():
 
 def test_hosted_inference_input_token_limit_follows_model_token_limit(monkeypatch):
     monkeypatch.setenv("MODEL_PROVIDER", "OPEN_AI")
-    monkeypatch.setenv("MODEL", "gpt-5.6-luna")
+    monkeypatch.setenv("MODEL", "gpt-6-luna")
     monkeypatch.setenv("MODEL_TOKEN_LIMIT", "400000")
     from src.anubis.utils.context import GlobalContext
 
@@ -123,7 +123,7 @@ def test_hosted_inference_input_token_limit_follows_model_token_limit(monkeypatc
 
 def test_hosted_inference_input_token_limit_reads_configured_ceiling(monkeypatch):
     monkeypatch.setenv("MODEL_PROVIDER", "OPEN_AI")
-    monkeypatch.setenv("MODEL", "gpt-5.6-luna")
+    monkeypatch.setenv("MODEL", "gpt-6-luna")
     monkeypatch.setenv("MODEL_TOKEN_LIMIT", "32768")
     from src.anubis.utils.context import GlobalContext
 

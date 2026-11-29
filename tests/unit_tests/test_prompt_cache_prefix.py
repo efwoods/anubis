@@ -348,7 +348,7 @@ def test_a_reply_served_from_the_cache_is_priced_at_the_cached_rate():
     )
     reply = AIMessage(content="I build things.")
     context = SimpleNamespace(
-        model="gpt-5.6-luna",
+        model="gpt-6-luna",
         image_model=None,
         classification_model=None,
         llama_model=None,
@@ -371,7 +371,7 @@ def test_a_reply_served_from_the_cache_is_priced_at_the_cached_rate():
 
 # --- Two messages: the fixed text and the per-turn text -----------------------
 #
-# gpt-5.6-luna keeps a prompt cache only at message boundaries. Measured on
+# gpt-6-luna keeps a prompt cache only at message boundaries. Measured on
 # 2026-09-20: with the per-turn text inside the one system message, six turns of
 # one conversation each WROTE ~8.3k tokens into the cache (billed above the
 # plain input rate) and read back none; with the fixed text as its own system
@@ -526,7 +526,7 @@ async def test_the_consciousness_message_records_where_the_per_turn_text_begins(
 async def test_two_turns_send_byte_identical_fixed_system_messages():
     """The fixed system message must not move at all between turns.
 
-    On gpt-5.6-luna a one-character difference anywhere in the system message
+    On gpt-6-luna a one-character difference anywhere in the system message
     discards the whole system message's cache.
     """
     from src.anubis.utils.prompts.system_prompts import PER_TURN_SECTION_START_KEY

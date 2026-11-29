@@ -174,7 +174,7 @@ async def test_the_triage_call_is_metered_beside_the_messages(harness, monkeypat
         "cache_write_tokens": 0,
         "total_cost": 0.00084,
         "latency_ms": 812.5,
-        "model_name": "gpt-5.6-luna",
+        "model_name": "gpt-6-luna",
     }
     frames = await _frames([((), "custom", triage_usage), ((), "custom", DECISION)])
 

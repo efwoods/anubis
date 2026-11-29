@@ -209,9 +209,9 @@ class GlobalContext:
     # metadata={"description": "Cost of one image-model input token served from the prompt cache."},
 
     image_model_reasoning_effort: str = field(
-        default="minimal",
+        default="none",
         metadata={
-            "description": "Reasoning effort sent with every IMAGE_MODEL call (minimal, low, medium, high; empty sends none and the vendor default applies). Measured 2026-10-02 on gpt-5-nano with one 234,156-byte image, three calls each: vendor default 3,582-4,939 ms with 320-576 reasoning tokens; minimal 1,113-1,269 ms with 0 reasoning tokens. Every look, ambient snapshot and attached image waits on this call. Env IMAGE_MODEL_REASONING_EFFORT."
+            "description": "Reasoning effort sent with every IMAGE_MODEL call (none, low, medium, high, xhigh for gpt-6-luna; an empty setting sends no effort and the vendor default applies). The default is none since 2026-11-28: gpt-6-luna answers reasoning_effort='minimal' with HTTP 400 \"Unsupported value: 'reasoning_effort' does not support 'minimal' with this model\" (measured on dev, 2026-11-28), which failed every image description call. Measured 2026-10-02 on gpt-5-nano with one 234,156-byte image, three calls each: vendor default 3,582-4,939 ms with 320-576 reasoning tokens; minimal 1,113-1,269 ms with 0 reasoning tokens. Every look, ambient snapshot and attached image waits on this call. Env IMAGE_MODEL_REASONING_EFFORT."
         },
     )
 
@@ -3254,7 +3254,7 @@ class GlobalContext:
     )
 
     baseline_response_threshold: float = field(
-        default=50.28996962457905,
+        default=46.23839416901634,
         metadata={
             "description": "Pre-calculated IQR threshold for the empirical representation of the squared mahalanobis distances of the features presented from the unmodified chatgpt responses using a leave-one-out method. Recalibrated and written back by scripts/retrain_chatgpt_baseline.py whenever the inference model is upgraded, and by data/build_baseline_features_arr.py whenever the feature vector changes (current: 28-wide v4 vector)."
         }

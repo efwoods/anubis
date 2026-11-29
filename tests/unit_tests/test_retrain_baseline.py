@@ -156,14 +156,14 @@ class TestModelConfigurationRewrite:
         environment_file = tmp_path / ".env"
         environment_file.write_text(SYNTHETIC_ENVIRONMENT_TEXT, encoding="utf-8")
         configuration = ModelConfiguration(
-            model="gpt-5.6-luna",
+            model="gpt-6-luna",
             model_provider="OPEN_AI",
             model_prompt_cost="0.0000002",
             model_completion_cost="0.0000012",
         )
         write_model_configuration_to_environment_files(configuration, [environment_file])
         updated = environment_file.read_text(encoding="utf-8")
-        assert 'MODEL="gpt-5.6-luna"\n' in updated
+        assert 'MODEL="gpt-6-luna"\n' in updated
         assert "MODEL_COMPLETION_COST=0.0000012\n" in updated
         assert "MODEL_PROMPT_COST=0.0000002\n" in updated
         # Untouched: the commented alternatives, the look-alike names, the threshold.
@@ -177,7 +177,7 @@ class TestModelConfigurationRewrite:
         environment_file = tmp_path / ".env"
         environment_file.write_text(SYNTHETIC_ENVIRONMENT_TEXT, encoding="utf-8")
         write_model_configuration_to_environment_files(
-            ModelConfiguration(model="gpt-5.6-luna"), [environment_file]
+            ModelConfiguration(model="gpt-6-luna"), [environment_file]
         )
         updated = environment_file.read_text(encoding="utf-8")
         assert "MODEL_PROVIDER=OPEN_AI\n" in updated
@@ -202,7 +202,7 @@ class TestModelConfigurationRewrite:
             ModelConfiguration(model_token_limit="0").validate()
         with pytest.raises(SystemExit):
             ModelConfiguration(model="   ").validate()
-        ModelConfiguration(model="gpt-5.6-luna", model_prompt_cost="0.0000002").validate()
+        ModelConfiguration(model="gpt-6-luna", model_prompt_cost="0.0000002").validate()
 
     def test_cost_is_written_as_a_plain_decimal_never_scientific(self):
         assert format_cost_for_environment_file(2e-07) == "0.0000002"
@@ -210,12 +210,12 @@ class TestModelConfigurationRewrite:
         assert format_cost_for_environment_file(0.0) == "0"
 
     def test_merged_over_fills_only_the_unset_fields(self):
-        explicit = ModelConfiguration(model="gpt-5.6-luna")
+        explicit = ModelConfiguration(model="gpt-6-luna")
         fallback = ModelConfiguration(
             model="gpt-5.4-nano", model_provider="OPEN_AI", model_prompt_cost="0.0000002"
         )
         merged = explicit.merged_over(fallback)
-        assert merged.model == "gpt-5.6-luna"
+        assert merged.model == "gpt-6-luna"
         assert merged.model_provider == "OPEN_AI"
         assert merged.model_prompt_cost == "0.0000002"
 
@@ -233,7 +233,7 @@ class TestBaselineProvenance:
     def test_write_and_read_round_trip_with_prompt_fingerprint(self, tmp_path):
         provenance = build_baseline_provenance(
             ModelConfiguration(
-                model="gpt-5.6-luna",
+                model="gpt-6-luna",
                 model_provider="OPEN_AI",
                 model_prompt_cost="0.0000002",
                 model_completion_cost="0.0000012",
@@ -246,18 +246,53 @@ class TestBaselineProvenance:
         write_baseline_provenance(provenance, sidecar)
         read_back = read_baseline_provenance(sidecar)
         assert read_back == provenance
-        assert read_back["model"] == "gpt-5.6-luna"
+        assert read_back["model"] == "gpt-6-luna"
         assert read_back["baseline_response_threshold"] == 51.25
         assert read_back["style_system_prompt_sha256"] == hashlib.sha256(
             STYLE_SYSTEM_PROMPT.encode("utf-8")
         ).hexdigest()
         assert read_back["style_system_prompt_sha256"] == compute_style_system_prompt_sha256()
 
+    def test_provenance_records_the_sampling_parameters_and_is_not_stale(self):
+        """A sidecar written by a retrain must satisfy the startup staleness check."""
+        from scripts.retrain_chatgpt_baseline import BASELINE_PROVENANCE_SCHEMA_VERSION
+        from src.anubis.utils.dataset.baseline_provenance import (
+            SAMPLING_PARAMETERS_PROVENANCE_KEY,
+            baseline_is_stale_for_model,
+        )
+        from src.anubis.utils.model import openai_sampling_parameters
+
+        provenance = build_baseline_provenance(
+            ModelConfiguration(model="gpt-6-luna", model_provider="OPEN_AI"),
+            question_count=161,
+            conversation_count=161,
+            build_result=_FakeBuildResult(),
+        )
+        assert BASELINE_PROVENANCE_SCHEMA_VERSION == 2
+        assert provenance["schema_version"] == 2
+        assert provenance[SAMPLING_PARAMETERS_PROVENANCE_KEY] == openai_sampling_parameters(
+            "gpt-6-luna"
+        )
+        assert provenance[SAMPLING_PARAMETERS_PROVENANCE_KEY] == {"reasoning_effort": "none"}
+        assert baseline_is_stale_for_model(provenance, "gpt-6-luna") is False
+
+    def test_automatic_retrain_flag_skips_the_environment_file_comparison(self):
+        """The dev container is created from .env.dev; .env naming another MODEL must not abort."""
+        from scripts.retrain_chatgpt_baseline import parse_command_line_arguments
+        from src.anubis.utils.dataset.baseline_provenance import (
+            PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT,
+        )
+
+        assert parse_command_line_arguments([]).process_environment_is_authoritative is False
+        arguments = parse_command_line_arguments([PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT])
+        assert arguments.process_environment_is_authoritative is True
+        assert arguments.model is None
+
     def test_configuration_from_provenance_never_touches_the_token_limit(self):
         configuration = ModelConfiguration.from_provenance(
-            {"model": "gpt-5.6-luna", "model_provider": "OPEN_AI", "model_prompt_cost": "0.0000002"}
+            {"model": "gpt-6-luna", "model_provider": "OPEN_AI", "model_prompt_cost": "0.0000002"}
         )
-        assert configuration.model == "gpt-5.6-luna"
+        assert configuration.model == "gpt-6-luna"
         assert configuration.model_token_limit is None
         assert ("MODEL_TOKEN_LIMIT", None) not in configuration.provided_items()
 
@@ -426,7 +461,7 @@ class TestStoreCacheKeys:
             "read_artifact_store_values_from_disk",
             lambda: {key: f"<{key}>" for key in BASELINE_ARTIFACT_STORE_KEYS},
         )
-        provenance = {"model": "gpt-5.6-luna", "baseline_response_threshold": 51.25}
+        provenance = {"model": "gpt-6-luna", "baseline_response_threshold": 51.25}
 
         publish_baseline_to_store(context=object(), provenance=provenance)
 

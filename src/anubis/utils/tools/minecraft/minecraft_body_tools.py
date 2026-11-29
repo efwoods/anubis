@@ -229,7 +229,7 @@ def additional_as_is_text_of(value: Any) -> str:
 
 #: The opening of an act_in_minecraft argument object, with whitespace removed.
 #: A reply that holds this object as text instead of a tool call puts raw JSON
-#: into chat and speech (2026-10-04, gpt-5.6-luna replied
+#: into chat and speech (2026-10-04, gpt-6-luna replied
 #: '{"commands":[{"name":"follow","arguments":[]}]} I'm coming, Marshall.').
 _INLINE_ACT_OPENING = '{"commands":'
 

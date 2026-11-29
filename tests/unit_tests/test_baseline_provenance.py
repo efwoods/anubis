@@ -17,7 +17,10 @@ from src.anubis.utils.dataset import baseline_provenance as provenance_module
 from src.anubis.utils.dataset.baseline_provenance import (
     BASELINE_PROVENANCE_STORE_KEY,
     BASELINE_RETRAIN_LOCK_STORE_KEY,
+    PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT,
+    SAMPLING_PARAMETERS_PROVENANCE_KEY,
     baseline_is_stale_for_model,
+    current_inference_sampling_parameters,
     ensure_baseline_matches_model,
 )
 from src.anubis.utils.dataset.style_features import BASELINE_PROVENANCE_PATH
@@ -111,7 +114,7 @@ class _AppState:
         self.pool = pool
 
 
-def _context(model="gpt-5.6-luna", **overrides) -> GlobalContext:
+def _context(model="gpt-6-luna", **overrides) -> GlobalContext:
     values = {
         "model": model,
         "baseline_auto_retrain_lock_stale_after_seconds": 7200,
@@ -159,9 +162,18 @@ def _write_sidecar(root, model, threshold=50.0):
     sidecar = root / BASELINE_PROVENANCE_PATH
     sidecar.parent.mkdir(parents=True, exist_ok=True)
     sidecar.write_text(
-        json.dumps({"model": model, "baseline_response_threshold": threshold}),
+        json.dumps(_provenance(model, threshold)),
         encoding="utf-8",
     )
+
+
+def _provenance(model, threshold=50.0):
+    """A provenance record a retrain for ``model`` writes under the current sampling parameters."""
+    return {
+        "model": model,
+        "baseline_response_threshold": threshold,
+        SAMPLING_PARAMETERS_PROVENANCE_KEY: current_inference_sampling_parameters(model),
+    }
 
 
 async def _run(app_state):
@@ -173,19 +185,38 @@ async def _run(app_state):
 
 class TestStaleness:
     def test_truth_table(self):
-        assert baseline_is_stale_for_model(None, "gpt-5.6-luna") is True
-        assert baseline_is_stale_for_model({}, "gpt-5.6-luna") is True
-        assert baseline_is_stale_for_model({"model": "gpt-5.4-nano"}, "gpt-5.6-luna") is True
-        assert baseline_is_stale_for_model({"model": "gpt-5.6-luna"}, "gpt-5.6-luna") is False
-        assert baseline_is_stale_for_model({"model": " gpt-5.6-luna "}, "gpt-5.6-luna") is False
+        assert baseline_is_stale_for_model(None, "gpt-6-luna") is True
+        assert baseline_is_stale_for_model({}, "gpt-6-luna") is True
+        assert baseline_is_stale_for_model({"model": "gpt-5.4-nano"}, "gpt-6-luna") is True
+        assert baseline_is_stale_for_model(_provenance("gpt-6-luna"), "gpt-6-luna") is False
+        assert baseline_is_stale_for_model(_provenance(" gpt-6-luna "), "gpt-6-luna") is False
         # Nothing configured means nothing to compare against or retrain with.
         assert baseline_is_stale_for_model(None, "") is False
         assert baseline_is_stale_for_model({"model": "gpt-5.4-nano"}, None) is False
 
+    def test_right_model_name_without_a_sampling_record_is_stale(self):
+        """The 2026-11-28 failure: a rename rewrote ``model`` in a sidecar of the previous model."""
+        assert baseline_is_stale_for_model({"model": "gpt-6-luna"}, "gpt-6-luna") is True
+        assert (
+            baseline_is_stale_for_model(
+                {"model": "gpt-6-luna", SAMPLING_PARAMETERS_PROVENANCE_KEY: None}, "gpt-6-luna"
+            )
+            is True
+        )
+
+    def test_changed_sampling_parameters_are_stale_without_a_model_change(self):
+        """A corpus generated with ``temperature`` is stale once ``temperature`` is no longer sent."""
+        generated_with_temperature = _provenance("gpt-6-luna")
+        generated_with_temperature[SAMPLING_PARAMETERS_PROVENANCE_KEY] = {
+            "temperature": 0.1,
+            "reasoning_effort": "none",
+        }
+        assert baseline_is_stale_for_model(generated_with_temperature, "gpt-6-luna") is True
+
 
 class TestLadder:
     def test_disk_match_does_nothing(self, repository, spawned):
-        _write_sidecar(repository, "gpt-5.6-luna")
+        _write_sidecar(repository, "gpt-6-luna")
         pool = _FakePool()
         task = asyncio.run(_run(_AppState(_context(), pool)))
         assert task is None
@@ -213,7 +244,7 @@ class TestLadder:
         pool = _FakePool()
         pool.put(
             BASELINE_PROVENANCE_STORE_KEY,
-            {"model": "gpt-5.6-luna", "baseline_response_threshold": 61.5},
+            _provenance("gpt-6-luna", 61.5),
         )
         app_state = _AppState(_context(), pool)
         asyncio.run(_run(app_state))
@@ -229,23 +260,23 @@ class TestLadder:
         def script_side_effects():
             # What the real script does before exiting 0: writes the sidecar,
             # publishes provenance, releases the lock.
-            _write_sidecar(repository, "gpt-5.6-luna", threshold=58.0)
+            _write_sidecar(repository, "gpt-6-luna", threshold=58.0)
             pool.put(
                 BASELINE_PROVENANCE_STORE_KEY,
-                {"model": "gpt-5.6-luna", "baseline_response_threshold": 58.0},
+                _provenance("gpt-6-luna", 58.0),
             )
             pool.table.pop((BASELINE_RETRAIN_LOCK_STORE_KEY, BASELINE_RETRAIN_LOCK_STORE_KEY), None)
 
         spawned["outcomes"]["on_wait"] = script_side_effects
         app_state = _AppState(_context(), pool)
         asyncio.run(_run(app_state))
-        assert spawned["calls"] == [[]]
+        assert spawned["calls"] == [[PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT]]
         assert app_state.context.baseline_response_threshold == 58.0
         assert (BASELINE_RETRAIN_LOCK_STORE_KEY, BASELINE_RETRAIN_LOCK_STORE_KEY) not in pool.table
 
         # A later boot of the same checkout sees the sidecar and does nothing.
         asyncio.run(_run(_AppState(_context(), pool)))
-        assert spawned["calls"] == [[]]
+        assert spawned["calls"] == [[PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT]]
 
     def test_second_container_waits_for_the_lock_holder_then_adopts(self, repository, spawned):
         _write_sidecar(repository, "gpt-5.4-nano")
@@ -253,7 +284,7 @@ class TestLadder:
         pool.put(
             BASELINE_RETRAIN_LOCK_STORE_KEY,
             {
-                "model": "gpt-5.6-luna",
+                "model": "gpt-6-luna",
                 "owner": "sibling:1",
                 "started_at": datetime.now(timezone.utc).isoformat(),
             },
@@ -270,7 +301,7 @@ class TestLadder:
             # The sibling publishes while this container is polling.
             pool.put(
                 BASELINE_PROVENANCE_STORE_KEY,
-                {"model": "gpt-5.6-luna", "baseline_response_threshold": 59.0},
+                _provenance("gpt-6-luna", 59.0),
             )
             await task
 
@@ -285,14 +316,14 @@ class TestLadder:
         pool.put(
             BASELINE_RETRAIN_LOCK_STORE_KEY,
             {
-                "model": "gpt-5.6-luna",
+                "model": "gpt-6-luna",
                 "owner": "dead:1",
                 "started_at": (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat(),
             },
         )
-        spawned["outcomes"]["on_wait"] = lambda: _write_sidecar(repository, "gpt-5.6-luna", 57.0)
+        spawned["outcomes"]["on_wait"] = lambda: _write_sidecar(repository, "gpt-6-luna", 57.0)
         asyncio.run(_run(_AppState(_context(), pool)))
-        assert spawned["calls"] == [[]]
+        assert spawned["calls"] == [[PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT]]
 
     def test_failed_retrain_releases_the_lock_for_a_later_boot(self, repository, spawned, caplog):
         _write_sidecar(repository, "gpt-5.4-nano")
@@ -300,7 +331,7 @@ class TestLadder:
         spawned["outcomes"]["return_code"] = 1
         app_state = _AppState(_context(), pool)
         asyncio.run(_run(app_state))
-        assert spawned["calls"] == [[]]
+        assert spawned["calls"] == [[PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT]]
         assert (BASELINE_RETRAIN_LOCK_STORE_KEY, BASELINE_RETRAIN_LOCK_STORE_KEY) not in pool.table
         assert "failed (exit 1)" in caplog.text
         assert "BASELINE_RESPONSE_THRESHOLD" not in provenance_module.os.environ

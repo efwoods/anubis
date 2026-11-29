@@ -23,18 +23,18 @@ def test_attach_visible_reply_metadata_writes_created_at_and_dev_text_model(
 
     monkeypatch.setenv("DEV", "TRUE")
     monkeypatch.setenv("MODEL_PROVIDER", "OPEN_AI")
-    monkeypatch.setenv("MODEL", "gpt-5.6-luna")
+    monkeypatch.setenv("MODEL", "gpt-6-luna")
     from src.anubis.utils.context import GlobalContext
 
     record_text_inference(
         model_provider="OPEN_AI",
-        model="gpt-5.6-luna",
+        model="gpt-6-luna",
     )
     reply = AIMessage(content="Hello.")
     message_record.attach_visible_reply_metadata(reply, context=GlobalContext())
     assert reply.response_metadata["created_at"]
     assert reply.additional_kwargs["created_at"] == reply.response_metadata["created_at"]
-    assert reply.response_metadata["text_model"] == "gpt-5.6-luna"
+    assert reply.response_metadata["text_model"] == "gpt-6-luna"
     assert reply.response_metadata["text_model_provider"] == "OPEN_AI"
 
 
@@ -53,7 +53,7 @@ def test_attach_visible_reply_metadata_omits_text_model_outside_dev(monkeypatch)
 
     monkeypatch.setenv("DEV", "FALSE")
     monkeypatch.setenv("MODEL_PROVIDER", "OPEN_AI")
-    monkeypatch.setenv("MODEL", "gpt-5.6-luna")
+    monkeypatch.setenv("MODEL", "gpt-6-luna")
     from src.anubis.utils.context import GlobalContext
 
     reply = AIMessage(content="Hello.")

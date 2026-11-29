@@ -250,7 +250,7 @@ def test_capability_questions_keep_tools_on_every_model():
     )
 
     eleven_b = SimpleNamespace(model="meta/llama-3.2-11b-vision-instruct")
-    luna = SimpleNamespace(model="gpt-5.6-luna")
+    luna = SimpleNamespace(model="gpt-6-luna")
     ninety_b = SimpleNamespace(model="meta/llama-3.2-90b-vision-instruct")
 
     for context in (eleven_b, luna, ninety_b):

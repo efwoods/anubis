@@ -148,7 +148,7 @@ def _captured_chat_openai_arguments(monkeypatch, **init_model_arguments):
             return self
 
     monkeypatch.setattr(langchain_openai, "ChatOpenAI", RecordingChatOpenAI)
-    monkeypatch.setenv("MODEL", "gpt-5.6-luna")
+    monkeypatch.setenv("MODEL", "gpt-6-luna")
     monkeypatch.setenv("CLASSIFICATION_MODEL", "gpt-5-nano")
     model_module.init_model(response_format=dict, **init_model_arguments)
     return captured_arguments
@@ -158,7 +158,7 @@ def test_summaries_run_on_the_inference_model_without_reasoning(monkeypatch):
     captured_arguments = _captured_chat_openai_arguments(
         monkeypatch, structured_output_on_inference_model=True
     )
-    assert captured_arguments["model"] == "gpt-5.6-luna"
+    assert captured_arguments["model"] == "gpt-6-luna"
     assert captured_arguments["reasoning_effort"] == "none"
     assert "top_p" not in captured_arguments
 

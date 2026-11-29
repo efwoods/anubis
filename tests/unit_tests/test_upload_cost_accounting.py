@@ -31,7 +31,7 @@ from src.anubis.utils.billing.metering import (
 class PricingContextStub:
     """The pricing fields the price table reads on ``GlobalContext``."""
 
-    model: str = "gpt-5.6-luna"
+    model: str = "gpt-6-luna"
     model_prompt_cost: float = 0.0000002
     model_completion_cost: float = 0.00000125
     model_cached_prompt_cost: float = 0.00000002
@@ -79,7 +79,7 @@ def test_cached_and_written_prompt_tokens_are_priced_at_their_own_rates() -> Non
     neither read from nor written to the cache.
     """
     cost = price_model_token_usage(
-        "gpt-5.6-luna",
+        "gpt-6-luna",
         PricingContextStub(),
         prompt_tokens=1_000_000,
         completion_tokens=10_000,
@@ -98,7 +98,7 @@ def test_pricing_never_charges_the_uncached_rate_twice() -> None:
     """Cached tokens reported as the whole prompt leave nothing at full price."""
     assert (
         price_model_token_usage(
-            "gpt-5.6-luna",
+            "gpt-6-luna",
             PricingContextStub(),
             prompt_tokens=1_000,
             cached_prompt_tokens=1_000,

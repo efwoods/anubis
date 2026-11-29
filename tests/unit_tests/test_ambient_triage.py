@@ -264,7 +264,7 @@ async def test_classify_observation_reports_the_classifier_call_usage(monkeypatc
                     "total_tokens": 3200,
                     "input_token_details": {"cache_read": 1000},
                 },
-                response_metadata={"model_name": "gpt-5.6-luna"},
+                response_metadata={"model_name": "gpt-6-luna"},
             )
             model_result = LLMResult(
                 generations=[[ChatGeneration(message=generation_message)]]
@@ -297,7 +297,7 @@ async def test_classify_observation_reports_the_classifier_call_usage(monkeypatc
     assert classification.decision == "ignore"
     assert len(usage_readings) == 1
     usage_reading = usage_readings[0]
-    assert usage_reading["model_name"] == "gpt-5.6-luna"
+    assert usage_reading["model_name"] == "gpt-6-luna"
     assert usage_reading["prompt_tokens"] == 3000
     assert usage_reading["completion_tokens"] == 200
     assert usage_reading["cached_prompt_tokens"] == 1000

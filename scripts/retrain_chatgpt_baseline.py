@@ -39,7 +39,7 @@ command.
 Usage::
 
     # Switch the model, rewrite the env files, regenerate, refit, publish, verify.
-    python scripts/retrain_chatgpt_baseline.py --model gpt-5.6-luna \
+    python scripts/retrain_chatgpt_baseline.py --model gpt-6-luna \
         --model-provider OPEN_AI \
         --model-prompt-cost 0.0000002 --model-completion-cost 0.0000012
 
@@ -90,6 +90,11 @@ from data.build_baseline_features_arr import (  # noqa: E402
 )
 from data.standardized_questions import ALL_STANDARDIZED_QUESTIONS  # noqa: E402
 from src.anubis.utils.context import GlobalContext  # noqa: E402
+from src.anubis.utils.dataset.baseline_provenance import (  # noqa: E402
+    PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT,
+    SAMPLING_PARAMETERS_PROVENANCE_KEY,
+    current_inference_sampling_parameters,
+)
 from src.anubis.utils.dataset.style_features import (  # noqa: E402
     BASELINE_FEATURES_ARR_PATH,
     BASELINE_FEATURES_EXPLAINER_PATH,
@@ -136,7 +141,10 @@ ENVIRONMENT_FILE_PATHS = [
 ]
 CONTEXT_MODULE_PATH = REPOSITORY_ROOT / "src" / "anubis" / "utils" / "context.py"
 BASELINE_PROVENANCE_FILE_PATH = REPOSITORY_ROOT / BASELINE_PROVENANCE_PATH
-BASELINE_PROVENANCE_SCHEMA_VERSION = 1
+# Version 2 (2026-11-28) added ``inference_sampling_parameters``: the sampling
+# parameters the corpus was generated under, which the automatic retrain compares
+# with the sampling parameters in force (see ``baseline_is_stale_for_model``).
+BASELINE_PROVENANCE_SCHEMA_VERSION = 2
 
 # The model-configuration lines this script may rewrite in the env files. Each
 # anchor is a line-start regex so the commented ``# MODEL=...`` alternatives that
@@ -564,6 +572,12 @@ def build_baseline_provenance(
         "schema_version": BASELINE_PROVENANCE_SCHEMA_VERSION,
         "model": configuration.model,
         "model_provider": configuration.model_provider,
+        # The sampling parameters every corpus reply was generated under, read
+        # from the same function ``init_model`` calls. A later change to the
+        # sampling parameters makes the recorded baseline stale at API startup.
+        SAMPLING_PARAMETERS_PROVENANCE_KEY: current_inference_sampling_parameters(
+            configuration.model
+        ),
         "model_prompt_cost": configuration.model_prompt_cost,
         "model_completion_cost": configuration.model_completion_cost,
         "generated_at": datetime.now(UTC).replace(microsecond=0).isoformat(),
@@ -963,7 +977,7 @@ def parse_command_line_arguments(argument_list: List[str] | None = None) -> argp
             "and publish the result to the store."
         )
     )
-    parser.add_argument("--model", help='New MODEL, e.g. gpt-5.6-luna (written as MODEL="...").')
+    parser.add_argument("--model", help='New MODEL, e.g. gpt-6-luna (written as MODEL="...").')
     parser.add_argument("--model-provider", help="New MODEL_PROVIDER, e.g. OPEN_AI.")
     parser.add_argument(
         "--model-prompt-cost",
@@ -983,6 +997,17 @@ def parse_command_line_arguments(argument_list: List[str] | None = None) -> argp
         help=(
             "Env file loaded into this process (without overriding it) and checked "
             "against the process MODEL. Rewrites always target both .env and .env.dev."
+        ),
+    )
+    parser.add_argument(
+        PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT,
+        dest="process_environment_is_authoritative",
+        action="store_true",
+        help=(
+            "Retrain with the MODEL the process environment holds, without comparing "
+            "the process MODEL against --environment-file. Passed by the automatic "
+            "retrain at API startup, where the container has just been created from "
+            "the container's own env file."
         ),
     )
     mode_group = parser.add_mutually_exclusive_group()
@@ -1106,7 +1131,17 @@ def run_full_retrain(arguments: argparse.Namespace) -> None:
     environment_file_path = REPOSITORY_ROOT / arguments.environment_file
     load_environment_file_into_process(environment_file_path)
     if requested_configuration.model is None:
-        assert_process_model_matches_environment_file(environment_file_path)
+        if arguments.process_environment_is_authoritative:
+            # The automatic retrain at API startup: the container was created
+            # from the container's own env file (``.env.dev`` on dev), which may
+            # name a different MODEL than ``--environment-file`` does.
+            print(
+                "  Process environment is authoritative: MODEL="
+                f"{(os.environ.get('MODEL') or '').strip()!r} is used without comparing "
+                f"against {environment_file_path.name}."
+            )
+        else:
+            assert_process_model_matches_environment_file(environment_file_path)
     context = GlobalContext()
     # What the sidecar will record: the operator's explicit values, else what the
     # process is configured with (so an automatic, flag-less retrain still records

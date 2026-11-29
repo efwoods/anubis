@@ -33,7 +33,7 @@ DEV_API_CONTAINER ?= anubis-dev-langgraph-api-dev-1
 
 # Switch the inference model and rebuild every baseline artifact in one command
 # (wraps scripts/switch_inference_model.sh, which can also be run directly):
-#   make retrain_baseline ARGS='--model gpt-5.6-luna --model-provider OPEN_AI \
+#   make retrain_baseline ARGS='--model gpt-6-luna --model-provider OPEN_AI \
 #       --model-prompt-cost 0.0000002 --model-completion-cost 0.0000012'
 # Then `make recreate_dev_api`: env_file is read when a container is CREATED, so
 # the rewritten MODEL / costs / BASELINE_RESPONSE_THRESHOLD only reach the API

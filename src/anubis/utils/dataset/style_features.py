@@ -567,6 +567,27 @@ from sklearn.covariance import LedoitWolf
 from sklearn.preprocessing import StandardScaler
 
 
+def ground_truth_empirical_threshold_as_float(stored_ground_truth_threshold) -> float:
+    """Return the stored ground-truth distance threshold as one Python float.
+
+    The store holds the threshold as ``ground_truth_text_empirical_threshold_list_str``:
+    a JSON string of either one number or a one-element list (the calibration
+    writes ``threshold.tolist()``), and older rows hold the already-parsed number
+    or list. ``np.array(...).flatten()`` turns every one of those forms into an
+    array of shape ``(1,)``, and element ``0`` of that array is the threshold.
+
+    Returning a Python float matters: numpy 2.5.3 raises "only 0-dimensional
+    arrays can be converted to Python scalars" for ``float()`` of a shape ``(1,)``
+    array, which failed the ground-truth comparison of every reply on 2026-11-28
+    when the caller converted the array itself.
+    """
+    if isinstance(stored_ground_truth_threshold, str):
+        parsed_ground_truth_threshold = json.loads(stored_ground_truth_threshold)
+    else:
+        parsed_ground_truth_threshold = stored_ground_truth_threshold
+    return float(np.array(parsed_ground_truth_threshold, dtype=float).flatten()[0])
+
+
 def compute_mahalanobis_distance(synthetic_features, reference_feature_array):
     """Compute Mahalanobis distance between synthetic features and reference features of a dataset.
 

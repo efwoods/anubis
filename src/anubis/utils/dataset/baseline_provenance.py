@@ -54,6 +54,16 @@ BASELINE_PROVENANCE_STORE_KEY = "baseline_provenance"
 BASELINE_RETRAIN_LOCK_STORE_KEY = "baseline_retrain_lock"
 RETRAIN_SCRIPT_RELATIVE_PATH = Path("scripts") / "retrain_chatgpt_baseline.py"
 RETRAIN_LOG_RELATIVE_PATH = Path("data") / "baseline_retrain.log"
+# Provenance field holding the sampling parameters the corpus was generated under.
+SAMPLING_PARAMETERS_PROVENANCE_KEY = "inference_sampling_parameters"
+# Passed to the retrain script by the automatic retrain. The retrain script
+# otherwise compares the process MODEL with the MODEL line of ``.env`` and exits
+# when the two differ; the dev container is created from ``.env.dev``, so on
+# 2026-11-28 every automatic retrain on dev exited at stage 0 because ``.env``
+# still named the previous model. A container that has just booted holds exactly
+# the environment the container was created from, so the process environment is
+# the authority for an automatic retrain.
+PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT = "--process-environment-is-authoritative"
 
 # Store rows live in the ``{"value": <str>}`` envelope the runtime's read-through
 # cache writes, at their namespace root (prefix == key).
@@ -133,6 +143,21 @@ async def load_baseline_provenance_from_store(pool: Any) -> JsonDict | None:
     return provenance if isinstance(provenance, dict) else None
 
 
+def current_inference_sampling_parameters(configured_model: str | None) -> JsonDict:
+    """Return the sampling parameters ``init_model`` sends for ``configured_model``.
+
+    The baseline corpus is a sample of how the inference model writes UNDER these
+    sampling parameters, so the sampling parameters are part of what the baseline
+    was fitted on. The dictionary comes from ``openai_sampling_parameters``, the
+    same function ``init_model`` calls, so the provenance record and the live
+    requests cannot drift apart. Imported lazily: ``model.py`` pulls provider
+    SDKs that this module must not load at import time.
+    """
+    from src.anubis.utils.model import openai_sampling_parameters
+
+    return dict(openai_sampling_parameters(configured_model))
+
+
 def baseline_is_stale_for_model(
     provenance: JsonDict | None, configured_model: str | None
 ) -> bool:
@@ -142,13 +167,28 @@ def baseline_is_stale_for_model(
     to retrain with), so that is never stale. No provenance at all IS stale: a
     baseline nobody can attribute to a model is exactly the state this module
     exists to end.
+
+    The model name alone is not enough evidence. On 2026-11-28 a worktree-wide
+    rename of the model name rewrote the sidecar's ``model`` field, so every boot
+    reported a match while the corpus was still the previous model's, and the
+    removal of ``temperature`` changed how the model writes without changing the
+    model name at all. The provenance therefore also has to record the sampling
+    parameters the corpus was generated under
+    (``SAMPLING_PARAMETERS_PROVENANCE_KEY``), and the recorded sampling parameters
+    have to equal the sampling parameters in force now. A provenance record with
+    no sampling parameters predates that record and is stale.
     """
     configured = (configured_model or "").strip()
     if not configured:
         return False
     if not provenance:
         return True
-    return (str(provenance.get("model") or "")).strip() != configured
+    if (str(provenance.get("model") or "")).strip() != configured:
+        return True
+    recorded_sampling_parameters = provenance.get(SAMPLING_PARAMETERS_PROVENANCE_KEY)
+    if not isinstance(recorded_sampling_parameters, dict):
+        return True
+    return recorded_sampling_parameters != current_inference_sampling_parameters(configured)
 
 
 def _lock_value(model: str) -> JsonDict:
@@ -310,7 +350,7 @@ async def _adopt_published_baseline(app_state: Any, provenance: JsonDict, root: 
 
 async def _run_retrain_and_adopt(app_state: Any, pool: Any, model: str, root: Path) -> None:
     """Step 3 (lock held): run the retrain, then adopt its threshold here."""
-    process = spawn_retrain_script([], root)
+    process = spawn_retrain_script([PROCESS_ENVIRONMENT_IS_AUTHORITATIVE_ARGUMENT], root)
     logger.warning(
         "Baseline retrain for MODEL=%r started (pid %s); output in %s",
         model,
@@ -325,7 +365,8 @@ async def _run_retrain_and_adopt(app_state: Any, pool: Any, model: str, root: Pa
             logger.warning("Baseline retrain for MODEL=%r finished and was published", model)
             return
         logger.error(
-            "Baseline retrain exited 0 but the sidecar does not name MODEL=%r; leaving the "
+            "Baseline retrain exited 0 but the sidecar does not name MODEL=%r with the "
+            "sampling parameters in force; leaving the "
             "lock released so a later boot retries. Log tail:\n%s",
             model,
             _log_tail(root),
@@ -384,6 +425,16 @@ async def ensure_baseline_matches_model(app_state: Any) -> asyncio.Task[None] | 
         return None
 
     recorded_model = (disk_provenance or {}).get("model")
+    if str(recorded_model or "").strip() == model:
+        # Same model name, so the stale part is the sampling record. Name both
+        # sampling records in the log line; "built from MODEL='x' but the API runs
+        # MODEL='x'" alone does not say why a retrain starts.
+        recorded_model = (
+            f"{model} under sampling parameters "
+            f"{(disk_provenance or {}).get(SAMPLING_PARAMETERS_PROVENANCE_KEY)!r} "
+            f"(sampling parameters now in force: "
+            f"{current_inference_sampling_parameters(model)!r})"
+        )
     if not context.baseline_auto_retrain_on_model_change:
         logger.warning(
             "Style baseline was built from MODEL=%r but the API runs MODEL=%r; automatic "

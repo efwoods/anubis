@@ -41,7 +41,7 @@ def _pending_items():
         ),
         pending_turn_cost_item(
             INFERENCE_TYPE_AMBIENT_TRIAGE,
-            model_name="gpt-5.6-luna",
+            model_name="gpt-6-luna",
             prompt_tokens=3000,
             completion_tokens=200,
             cached_prompt_tokens=1000,
@@ -64,7 +64,7 @@ def _pending_items():
 
 def test_the_breakdown_totals_the_reply_and_every_pending_call():
     turn_cost = build_turn_cost_breakdown(
-        REPLY_METADATA, _pending_items(), reply_model_name="gpt-5.6-luna"
+        REPLY_METADATA, _pending_items(), reply_model_name="gpt-6-luna"
     )
 
     assert turn_cost["total_cost_usd"] == pytest.approx(
@@ -74,7 +74,7 @@ def test_the_breakdown_totals_the_reply_and_every_pending_call():
         4049 + 1103
     )
     assert turn_cost["reply"] == {
-        "model_name": "gpt-5.6-luna",
+        "model_name": "gpt-6-luna",
         "prompt_tokens": 40000,
         "completion_tokens": 120,
         "cached_prompt_tokens": 32000,

@@ -596,16 +596,17 @@ async def _attach_analyzed_features(avatar_response: AIMessage, runtime: Runtime
             ground_truth_candidate_arr = np.array(list(ground_truth_features_dict.values()))
 
             import base64, shap, pandas as pd
-            from src.anubis.utils.dataset.style_features import FEATURE_NAMES
+            from src.anubis.utils.dataset.style_features import (
+                FEATURE_NAMES,
+                ground_truth_empirical_threshold_as_float,
+            )
 
-            if isinstance(ground_truth_text_empirical_threshold_list_str, str):
-                ground_truth_text_empirical_threshold = np.array(
-                    json.loads(ground_truth_text_empirical_threshold_list_str)
-                ).flatten()
-            else:
-                ground_truth_text_empirical_threshold = np.array(
-                    ground_truth_text_empirical_threshold_list_str
-                ).flatten()
+            # A Python float, never a numpy array: see
+            # ground_truth_empirical_threshold_as_float for the numpy 2.5.3 failure
+            # that an array here caused on every reply.
+            ground_truth_text_empirical_threshold = ground_truth_empirical_threshold_as_float(
+                ground_truth_text_empirical_threshold_list_str
+            )
 
             ground_truth_text_features_model = pickle.loads(
                 base64.b64decode(ground_truth_text_features_model_b64_pkl)

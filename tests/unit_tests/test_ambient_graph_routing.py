@@ -391,7 +391,7 @@ async def test_the_triage_call_usage_is_emitted_for_metering(workflow):
     app, decisions, _avatar_runs = workflow
     decisions["next"] = "ignore"
     decisions["usage_reading"] = {
-        "model_name": "gpt-5.6-luna",
+        "model_name": "gpt-6-luna",
         "prompt_tokens": 3000,
         "completion_tokens": 200,
         "cached_prompt_tokens": 1000,
@@ -410,9 +410,9 @@ async def test_the_triage_call_usage_is_emitted_for_metering(workflow):
     assert triage_usage_event["total_tokens"] == 3200
     assert triage_usage_event["cached_prompt_tokens"] == 1000
     assert triage_usage_event["latency_ms"] == 812.5
-    assert triage_usage_event["model_name"] == "gpt-5.6-luna"
+    assert triage_usage_event["model_name"] == "gpt-6-luna"
     assert triage_usage_event["total_cost"] == price_model_token_usage(
-        "gpt-5.6-luna",
+        "gpt-6-luna",
         GlobalContext(),
         prompt_tokens=3000,
         completion_tokens=200,
@@ -422,7 +422,7 @@ async def test_the_triage_call_usage_is_emitted_for_metering(workflow):
 
 
 TRIAGE_USAGE_READING = {
-    "model_name": "gpt-5.6-luna",
+    "model_name": "gpt-6-luna",
     "prompt_tokens": 3000,
     "completion_tokens": 200,
     "cached_prompt_tokens": 1000,

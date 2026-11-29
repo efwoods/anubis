@@ -12,7 +12,7 @@ ROLE_SECTION_OPENING_TAG = "\n<ROLE>\n"
 # records the character offset where the per-turn sections begin (this turn's
 # status blocks, then ROLE). ``DynamicConsciousnessPrompt`` sends the text
 # before the offset as the system message and the text from the offset onward
-# as a second system message beside the person's newest words. gpt-5.6-luna
+# as a second system message beside the person's newest words. gpt-6-luna
 # keeps a prompt cache only at message boundaries, so a per-turn value inside
 # the one system message discarded the whole system message's cache on every
 # turn. The offset is metadata rather than a marker in the text, so every

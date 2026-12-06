@@ -146,32 +146,38 @@ def text_inference_record(context: GlobalContext | None = None) -> dict[str, Any
     }
 
 
+# No call sends ``temperature``. gpt-6-luna answers a request carrying
+# ``temperature=0.1`` with HTTP 400 "Unsupported value: 'temperature' does not
+# support 0.1 with this model. Only the default (1) value is supported" (observed
+# 2026-12-04), so every model runs at its vendor default temperature.
+#
 # Inference models that reject the ``top_p`` sampling parameter: OpenAI answers
 # every request with HTTP 400 "Unsupported parameter: 'top_p' is not supported
-# with this model" (observed for gpt-5.6-luna on 2026-09-03; ``temperature`` is
-# still accepted). Matched by prefix on MODEL so point releases stay covered.
-TOP_P_UNSUPPORTED_MODEL_PREFIXES = ("gpt-5.6-luna",)
+# with this model" (observed for gpt-5.6-luna on 2026-09-03 and for gpt-6-luna on
+# 2026-12-04). Matched by prefix on MODEL so point releases stay covered.
+TOP_P_UNSUPPORTED_MODEL_PREFIXES = ("gpt-5.6-luna", "gpt-6-luna")
 # Inference models that only accept function tools on the chat-completions
 # endpoint when reasoning is switched off: OpenAI answers a tool-bound request
 # with HTTP 400 "Function tools with reasoning_effort are not supported for
 # gpt-5.6-luna in /v1/chat/completions. To use function tools, use /v1/responses
 # or set reasoning_effort to 'none'" (observed 2026-09-03; the default effort,
-# and 'low', both fail). Every avatar turn binds the identity tools, so these
-# models are always called with reasoning_effort='none'.
-REASONING_EFFORT_NONE_MODEL_PREFIXES = ("gpt-5.6-luna",)
+# and 'low', both fail; gpt-6-luna answers the same way, observed 2026-12-04).
+# Every avatar turn binds the identity tools, so these models are always called
+# with reasoning_effort='none'.
+REASONING_EFFORT_NONE_MODEL_PREFIXES = ("gpt-5.6-luna", "gpt-6-luna")
 
 
 def openai_sampling_parameters(model_name: str | None) -> dict[str, Any]:
     """Return the per-model ``ChatOpenAI`` keyword arguments the inference path sends.
 
-    The low-temperature, low-top_p pairing is the sampling regime every avatar
-    reply has used; it is kept wherever the model accepts it. For a model in
-    :data:`TOP_P_UNSUPPORTED_MODEL_PREFIXES` only ``temperature`` is sent, since
-    sending ``top_p`` fails the whole call rather than being ignored; for a model
-    in :data:`REASONING_EFFORT_NONE_MODEL_PREFIXES` ``reasoning_effort="none"`` is
+    ``temperature`` is never sent, so every model runs at its vendor default.
+    ``top_p=0.1`` is kept wherever the model accepts it. For a model in
+    :data:`TOP_P_UNSUPPORTED_MODEL_PREFIXES` ``top_p`` is left out, since sending
+    it fails the whole call rather than being ignored; for a model in
+    :data:`REASONING_EFFORT_NONE_MODEL_PREFIXES` ``reasoning_effort="none"`` is
     added so tool-bound calls stay on the chat-completions endpoint.
     """
-    parameters: dict[str, Any] = {"temperature": 0.1}
+    parameters: dict[str, Any] = {}
     normalized_model_name = (model_name or "").strip()
     if not normalized_model_name.startswith(TOP_P_UNSUPPORTED_MODEL_PREFIXES):
         parameters["top_p"] = 0.1
@@ -269,7 +275,6 @@ def init_model(
             model = ChatOpenAI(
                 model=context.classification_model,
                 base_url=context.classification_model_base_url,
-                temperature=0.1,
                 api_key=context.classification_model_api_key,
             )
         model = model.with_structured_output(schema=response_format)
@@ -313,7 +318,6 @@ def init_model(
             model = ChatTogether(
                 model=model_name,
                 base_url=base_url,
-                temperature=0.1,
                 top_p=0.1,
                 api_key=api_key,
             ).bind_tools(
@@ -327,7 +331,6 @@ def init_model(
             model = ChatTogether(
                 model=model_name,
                 base_url=base_url,
-                temperature=0.1,
                 top_p=0.1,
                 api_key=api_key,
             )
@@ -460,7 +463,6 @@ def init_chat_model_unbound(
         together_model = ChatTogether(
             model=model_name,
             base_url=base_url,
-            temperature=0.1,
             top_p=0.1,
             api_key=api_key,
         )
@@ -499,7 +501,6 @@ def init_image_description_model():
     model = ChatOpenAI(
         model=model_name,
         base_url=base_url,
-        temperature=0.1,
         api_key=api_key,
         **reasoning_keyword_arguments,
     )
@@ -593,7 +594,6 @@ class AsyncLlamaAPIClientWrapper:
                 messages=formatted_messages,
                 model=self.model_name,
                 stream=False,
-                temperature=0.1,
                 # max_completion_tokens=4096,
                 top_p=0.1,
                 repetition_penalty=1,
@@ -626,7 +626,6 @@ class AsyncLlamaAPIClientWrapper:
                 messages=formatted_messages,
                 model=self.model_name,
                 stream=False,
-                temperature=0.1,
                 max_completion_tokens=16000,
                 top_p=0.1,
                 repetition_penalty=1,

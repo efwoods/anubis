@@ -29,7 +29,7 @@ streamlit run frontend/studio_chat_app.py
 #   2. evdev3/anubis-langgraph-api:latest  from Dockerfile — refreshes source on base, installs only changed deps
 ./dockerbuild.sh
 
-# Run production stack (Prometheus + Grafana included)
+# Run production stack
 ./dcrp.sh                              # docker compose -f docker-compose-prod.yml down && up
 ```
 
@@ -247,10 +247,6 @@ FastAPI app with SSE streaming on `POST /message/{assistant_id}`. The stream ope
 
 `init_model()` dispatches to provider-specific SDK imports lazily based on the `MODEL_PROVIDER` env var — accepted values are `OPEN_AI`, `TOGETHER`, `META` (Llama, via the OpenAI-compatible endpoint). All model providers must be configured via `GlobalContext` fields. Note speech (transcription/diarization) bypasses this and always uses OpenAI directly.
 
-### Observability
-
-Prometheus metrics are exposed on the FastAPI app. Grafana dashboard provisioned via `grafana/provisioning/`. Dev compose does not run Grafana/Prometheus; prod compose (`docker-compose-prod.yml`) does.
-
 ## Product roadmap & features
 
 `features/` holds the full product vision (one file per idea; `features/milestones-roadmap.md` is the authoritative status tracker). These are planning docs, **not** spec — verify against code before relying on a status. The product targets a Y Combinator launch and is organized into 13 domains: infrastructure, data ingestion, response-quality analysis, LangGraph optimization, API, use cases (twitch/twitter/email/messaging/discord/slack), monetization, user management, database management, advertising, ML adapter training, project management, funding.
@@ -288,7 +284,7 @@ Numbered phases from `milestones-roadmap.md`, with current status:
 - **Use-case interfaces**: Slack bot (`src/anubis/utils/tools/slack/slack_tools.py`; do email/query/files via API), Discord voice bot, Twilio text ambient agent (`text_features.md`), realtime voice agent for passive listening (`build_a_realtime_voice_agent.md`).
 - **Watch/listen/interact** (`watch_video_or_stream_and_interact_with_stream_of_text_in_public.md`): video→timestamped frame descriptions + transcribed audio → iteratively summarized conversation; podcast/music→text; live-stream→text; live-chat triage (ignore/respond/notify).
 - **Emotion & media generation**: emotional-trigger analysis updating current emotions/events (`emotion.md`); generate reference-conditioned images per emotion as emoji-replacements (`create_images...md`); generative video / Genie-3 world models (far future).
-- **Token metrics** (`token_usage_analysis.md`): per-request capture of tokens (total/prompt/completion), cost, latency — broken out by model and by inference type (image, structured-output, plain inference) and aggregated; log to `api_metrics` PG table, visualize in Grafana. Note `AsyncLlamaAPIClientWrapper` is free but cost is still computed; don't use it for real scaling.
+- **Token metrics** (`token_usage_analysis.md`): per-request capture of tokens (total/prompt/completion), cost, latency — broken out by model and by inference type (image, structured-output, plain inference) and aggregated; log to `api_metrics` PG table. Note `AsyncLlamaAPIClientWrapper` is free but cost is still computed; don't use it for real scaling.
 - **Conversation summarization** when threads grow too long (`conversation_summarization.md`).
 - **Far-future**: geo-located shareable avatars on a world map (memorials/markers/characters); neural data I/O (Neuralink thought-to-text); restaurant ordering to subsidize platform cost.
 

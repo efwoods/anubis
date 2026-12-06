@@ -1,8 +1,6 @@
 volumes:
     langgraph-data:
         driver: local
-    grafana-storage:
-        driver: local
     redis-data:
         driver: local
     # Shared whsec_ between stripe-cli and the API (local listen; not used in prod).

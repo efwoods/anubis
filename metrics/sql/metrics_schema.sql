@@ -28,7 +28,7 @@ CREATE INDEX IF NOT EXISTS idx_api_metrics_timestamp ON api_metrics(timestamp);
 CREATE INDEX IF NOT EXISTS idx_api_metrics_endpoint ON api_metrics(endpoint);
 CREATE INDEX IF NOT EXISTS idx_api_metrics_thread_id ON api_metrics(thread_id);
 
--- Optional: GIN indexes for JSONB filtering in Grafana / SQL
+-- Optional: GIN indexes for JSONB filtering in SQL
 -- CREATE INDEX IF NOT EXISTS idx_api_metrics_inference_json ON api_metrics USING GIN (inference_type_response_metrics);
 -- CREATE INDEX IF NOT EXISTS idx_api_metrics_model_json ON api_metrics USING GIN (model_type_response_metrics);
 

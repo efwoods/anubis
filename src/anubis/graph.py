@@ -175,9 +175,9 @@ def _attach_token_usage_metadata(
     When ``context`` is given the turn's dollar cost is derived here too, as
     ``response_metadata["total_cost"]`` = prompt tokens × ``MODEL_PROMPT_COST`` +
     completion tokens × ``MODEL_COMPLETION_COST`` (both dollars per single token).
-    The API layer reads that key into the Prometheus ``MODEL_COST_TOTAL`` counter
-    and the ``api_metrics.cost_usd`` column; before this derivation nothing on the
-    message path set the key, so both ledgers recorded 0 for every reply. Every
+    The API layer reads that key into the ``api_metrics.cost_usd`` column; before
+    this derivation nothing on the message path set the key, so the ``api_metrics``
+    ledger recorded 0 for every reply. Every
     turn is priced at the inference model's rates, including an adapter-inference
     turn, which runs through the Llama wrapper at a different tariff — a known
     approximation until adapter pricing is configured separately.

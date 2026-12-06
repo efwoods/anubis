@@ -47,15 +47,6 @@ from langgraph_sdk import get_client
 # (the only call site) — eager import of ``langchain_community`` adds ~7.3 s to
 # every cold start because the umbrella package eagerly registers many
 # integrations. The first PDF upload pays the import cost once.
-# Prometheus metrics
-from prometheus_client import (
-    CONTENT_TYPE_LATEST,
-    CollectorRegistry,
-    Counter,
-    Gauge,
-    Histogram,
-    generate_latest,
-)
 from psycopg_pool import AsyncConnectionPool
 from pydantic import BaseModel, BeforeValidator
 
@@ -737,11 +728,9 @@ async def _meter_message_usage(
 
     Best-effort and non-fatal: extracts billable tokens from the model response
     metadata, reports them to the correct Stripe meter keyed on the customer,
-    increments the Prometheus token/cost counters, and writes one
-    ``api_metrics`` row. A ``None`` customer id (anonymous user) makes the
+    and writes one ``api_metrics`` row. A ``None`` customer id (anonymous user) makes the
     Stripe report a no-op while still recording local metrics. The admin
-    testing account skips both billing writes (Prometheus observability is
-    kept); a dev enforcement-only bypass keeps both writes, so its usage stays
+    testing account skips both billing writes; a dev enforcement-only bypass keeps both writes, so its usage stays
     visible everywhere usage is read. Returns the turn's usage summary — this turn's actual token counts
     plus the caller's usage-versus-allotment snapshot for the governing meter —
     for endpoint responses; returns ``None`` when metering fails (the model
@@ -757,8 +746,8 @@ async def _meter_message_usage(
         cache_write_tokens = int(token_usage.get("cache_write_tokens") or 0)
         total_tokens = billable_tokens_from_metadata(response_metadata)
         # langchain_openai stamps model_name on the streamed reply; other providers
-        # may not, so fall back to the configured model rather than dropping the
-        # turn from the per-model Prometheus counters below.
+        # may not, so fall back to the configured model rather than recording
+        # the turn without a model name.
         model_name = (response_metadata or {}).get("model_name") or getattr(
             getattr(app_state, "context", None), "model", None
         )
@@ -817,18 +806,6 @@ async def _meter_message_usage(
                     f"{request_id}:{meter.value}" if request_id else None
                 ),
             )
-
-        if model_name and total_tokens > 0:
-            if prompt_tokens:
-                MODEL_TOKENS_TOTAL.labels(model=model_name, type="prompt").inc(
-                    prompt_tokens
-                )
-            if completion_tokens:
-                MODEL_TOKENS_TOTAL.labels(model=model_name, type="completion").inc(
-                    completion_tokens
-                )
-            if cost_usd:
-                MODEL_COST_TOTAL.labels(model=model_name).inc(cost_usd)
 
         if not metering_bypass.skips_metering_writes:
             local_row_written = await persist_api_metrics_row(
@@ -2531,50 +2508,6 @@ class MessageResponse(BaseModel):
     feedback: Optional[FeedbackData] = None
 
 
-# Create a custom registry for metrics
-registry = CollectorRegistry()
-
-# Define metrics
-REQUEST_COUNT = Counter(
-    "anubis_requests_total",
-    "Total number of requests",
-    ["method", "endpoint", "status"],
-    registry=registry,
-)
-
-REQUEST_LATENCY = Histogram(
-    "anubis_request_duration_seconds",
-    "Request duration in seconds",
-    ["method", "endpoint"],
-    registry=registry,
-)
-
-ACTIVE_REQUESTS = Gauge(
-    "anubis_active_requests", "Number of active requests", registry=registry
-)
-
-MODEL_TOKENS_TOTAL = Counter(
-    "anubis_model_tokens_total",
-    "Total number of tokens used by model",
-    ["model", "type"],  # type: prompt or completion
-    registry=registry,
-)
-
-MODEL_COST_TOTAL = Counter(
-    "anubis_model_cost_total_usd",
-    "Total cost in USD for model usage",
-    ["model"],
-    registry=registry,
-)
-
-API_RESPONSE_STATUS = Counter(
-    "anubis_api_response_status_total",
-    "Response status codes",
-    ["status"],
-    registry=registry,
-)
-
-
 class ASSISTANT_QUERY(BaseModel):
     assistant_id: UUID
     graph_id: str
@@ -3430,57 +3363,31 @@ app.state.active_message_turns = ActiveMessageTurnRegistry()
 app.state.look_contexts = LookContextRegistry()
 
 
-# Middleware for request metrics
+# Middleware that stamps each request with a request id and guards the
+# authentication catch-all paths.
 @app.middleware("http")
-async def metrics_middleware(request: Request, call_next):
-    start_time = time_ns()
+async def request_context_middleware(request: Request, call_next):
     request_id = str(uuid.uuid4())
 
     request.state.request_id = request_id
-    ACTIVE_REQUESTS.inc()
 
-    try:
-        if _is_auth_catch_all_target(method=request.method, path=request.url.path):
-            try:
-                # Called directly rather than through dependency injection, so
-                # BOTH credentials have to be handed over explicitly: an omitted
-                # argument would leave the parameter holding FastAPI's Depends
-                # sentinel instead of None.
-                await get_current_user(
-                    request=request,
-                    api_key=request.headers.get("API-KEY"),
-                    bearer_credentials=bearer_credentials_from_request(request),
-                )
-            except HTTPException as exc:
-                return JSONResponse(
-                    status_code=exc.status_code, content={"detail": exc.detail}
-                )
+    if _is_auth_catch_all_target(method=request.method, path=request.url.path):
+        try:
+            # Called directly rather than through dependency injection, so
+            # BOTH credentials have to be handed over explicitly: an omitted
+            # argument would leave the parameter holding FastAPI's Depends
+            # sentinel instead of None.
+            await get_current_user(
+                request=request,
+                api_key=request.headers.get("API-KEY"),
+                bearer_credentials=bearer_credentials_from_request(request),
+            )
+        except HTTPException as exc:
+            return JSONResponse(
+                status_code=exc.status_code, content={"detail": exc.detail}
+            )
 
-        response = await call_next(request)
-        latency_ms = (time_ns() - start_time) // 1_000_000
-
-        REQUEST_COUNT.labels(
-            method=request.method,
-            endpoint=str(request.url.path),
-            status=response.status_code,
-        ).inc()
-        REQUEST_LATENCY.labels(
-            method=request.method, endpoint=str(request.url.path)
-        ).observe(latency_ms / 1000)
-        API_RESPONSE_STATUS.labels(status=response.status_code).inc()
-
-        return response
-    except Exception as e:
-        latency_ms = (time_ns() - start_time) // 1_000_000
-        API_RESPONSE_STATUS.labels(status=500).inc()
-        raise
-    finally:
-        ACTIVE_REQUESTS.dec()
-
-
-@app.get("/metrics")
-async def prometheus_metrics():
-    return Response(content=generate_latest(registry), media_type=CONTENT_TYPE_LATEST)
+    return await call_next(request)
 
 
 @app.get("/*", include_in_schema=False)

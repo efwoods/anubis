@@ -211,7 +211,7 @@ async def _store_key_phrase_profile_detail(
     """Persist the scores, judgements and judgement cache beside the phrase list.
 
     The judgement cache is the reason this record exists at all: the judge runs
-    at a low but non-zero temperature, so re-judging the same phrase every
+    at the vendor default temperature, so re-judging the same phrase every
     calibration would make the stored set drift, and every drift forces a full
     recomputation of every document's stylometric row. Caching the judgement
     keeps a stable corpus producing a stable set.

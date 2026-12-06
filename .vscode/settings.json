@@ -18,5 +18,6 @@
       "username": "postgres",
       "password": "fastdatagatE33"
     }
-  ]
+  ],
+  "python.terminal.useEnvFile": true
 }

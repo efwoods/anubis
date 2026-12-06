@@ -795,6 +795,50 @@ class TestEnforceTierCapability:
             },
         }
 
+    @staticmethod
+    def _configure_administrator(monkeypatch, administrator_email: str) -> None:
+        from src.anubis.utils.billing import stripe_mode
+
+        monkeypatch.setitem(
+            stripe_mode._administrator_identity_cache,
+            "administrator",
+            ("", administrator_email),
+        )
+
+    def test_administrator_account_on_the_free_tier_passes_every_capability(
+        self, monkeypatch
+    ) -> None:
+        # The administrator account is never charged, so the administrator
+        # account can never subscribe in live Stripe mode; the stored free tier
+        # refused POST /speak with 403 on 2026-12-06.
+        from src.api.webapp import enforce_tier_capability
+
+        monkeypatch.setenv("UNRESTRICTED_METERED_ACCOUNT_IDENTIFIERS", "")
+        self._configure_administrator(monkeypatch, "eveng1neer.business@gmail.com")
+        administrator_account = self._account("free")
+        for capability in TierCapability:
+            assert (
+                enforce_tier_capability(administrator_account, capability)
+                is SubscriptionTier.PREMIUM
+            )
+
+    def test_unverified_claim_on_the_administrator_email_gains_no_capability(
+        self, monkeypatch
+    ) -> None:
+        from fastapi import HTTPException
+
+        from src.api.webapp import enforce_tier_capability
+
+        monkeypatch.setenv("UNRESTRICTED_METERED_ACCOUNT_IDENTIFIERS", "")
+        self._configure_administrator(monkeypatch, "eveng1neer.business@gmail.com")
+        unverified_account = self._account("free")
+        unverified_account["email_verified"] = False
+        with pytest.raises(HTTPException) as refusal:
+            enforce_tier_capability(
+                unverified_account, TierCapability.AUDIO_RESPONSES
+            )
+        assert refusal.value.status_code == 403
+
     def test_free_tier_is_refused_the_upload_capability(self, monkeypatch) -> None:
         from fastapi import HTTPException
 

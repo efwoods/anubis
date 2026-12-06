@@ -125,13 +125,46 @@ def resolve_tier(user: Mapping[str, Any] | None) -> SubscriptionTier:
     ``app_metadata.subscription_status.tier`` (kept in sync by the Stripe webhook),
     falling back to a top-level ``app_metadata.tier`` and finally to free. Any
     unknown or malformed value coerces to free via ``tier_from_value``.
+
+    The administrator account is the one exemption: the administrator account
+    always resolves to ``ADMINISTRATOR_TIER`` (see
+    ``is_tier_exempt_administrator``).
     """
     if is_anonymous_user(user):
         return SubscriptionTier.FREE
+    if is_tier_exempt_administrator(user):
+        return ADMINISTRATOR_TIER
     app_metadata = (user or {}).get("app_metadata") or {}
     subscription_status = app_metadata.get("subscription_status") or {}
     stored_tier = subscription_status.get("tier") or app_metadata.get("tier")
     return tier_from_value(stored_tier)
+
+
+# The tier the administrator account always holds, whatever Stripe recorded.
+ADMINISTRATOR_TIER = SubscriptionTier.PREMIUM
+
+
+def is_tier_exempt_administrator(user: Mapping[str, Any] | None) -> bool:
+    """Return whether ``user`` is the administrator account, exempt from tier gating.
+
+    The administrator account (``ADMIN_USER_ID`` / ``ADMIN_ACCOUNT_EMAIL``) is
+    never charged, so in live Stripe mode the administrator account has no
+    Stripe customer and can never hold a subscription: the stored tier of the
+    administrator account fell to free when the Pro trial ended on 2026-11-30,
+    and ``POST /speak`` refused the administrator account with 403 in
+    production and in development. Evan's decision (2026-12-06): the
+    administrator account is exempt and always resolves to
+    ``ADMINISTRATOR_TIER``.
+
+    The email address must be verified, so an unverified sign-up that claims
+    the administrator email address through another identity provider gains
+    no paid capability.
+    """
+    from src.anubis.utils.billing.stripe_mode import is_never_charged_account
+
+    if not user or user.get("email_verified") is not True:
+        return False
+    return is_never_charged_account(user)
 
 
 def user_has_capability(

@@ -24,6 +24,7 @@ import io
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -540,3 +541,221 @@ def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
         "id": request_id,
         "error": {"code": code, "message": message},
     }
+
+
+# ---------------------------------------------------------------------------
+# Afterlife: one server address for every avatar (the app directory listing)
+# ---------------------------------------------------------------------------
+#
+# An app directory lists ONE server address, while ``/mcp/avatar/{assistant_id}``
+# is one address per avatar. The Afterlife server therefore offers the same
+# four avatar tools with an ``assistant_id`` argument, plus ``list_avatars`` so
+# the calling model can find the ``assistant_id`` of an avatar by name.
+
+AFTERLIFE_SERVER_NAME = "afterlife"
+AFTERLIFE_SERVER_TITLE = "Afterlife"
+TOOL_LIST_AVATARS = "list_avatars"
+
+AfterlifeAvatarResolver = Callable[
+    [str], Awaitable[tuple[AvatarMcpIdentity, AvatarMcpBackend]]
+]
+AfterlifeAvatarLister = Callable[[], Awaitable[list[dict[str, Any]]]]
+
+
+def afterlife_initialize_result(
+    requested_version: Any = None,
+    icons: list[dict[str, Any]] | None = None,
+    website_url: str | None = None,
+) -> dict[str, Any]:
+    """JSON-RPC ``initialize`` result of the Afterlife server."""
+    server_info: dict[str, Any] = {
+        "name": AFTERLIFE_SERVER_NAME,
+        "title": AFTERLIFE_SERVER_TITLE,
+        "version": AVATAR_MCP_SERVER_VERSION,
+    }
+    if icons:
+        server_info["icons"] = icons
+    if website_url:
+        server_info["websiteUrl"] = website_url
+    return {
+        "protocolVersion": negotiated_protocol_version(requested_version),
+        "capabilities": {"tools": {"listChanged": False}},
+        "serverInfo": server_info,
+        "instructions": (
+            "Afterlife serves Neural Nexus avatars: reconstructions of people"
+            " built from the media of each person. Call"
+            f" {TOOL_LIST_AVATARS} to find the assistant_id of an avatar, then"
+            f" call {TOOL_MESSAGE_AVATAR} with the assistant_id to talk with"
+            " the avatar and relay the reply of the avatar word for word. Pass"
+            " the returned thread_id on the next call to continue the same"
+            f" conversation. The creator of an avatar calls {TOOL_UPLOAD_MEDIA}"
+            " to teach the avatar from files or web addresses, then"
+            f" {TOOL_GET_UPLOAD_STATUS} to follow the upload. Every tool call"
+            " needs the Neural Nexus account API key in the API-KEY header."
+        ),
+    }
+
+
+def afterlife_tool_descriptors() -> list[dict[str, Any]]:
+    """MCP tool descriptors of the Afterlife server.
+
+    The descriptors are the per-avatar descriptors with a required
+    ``assistant_id`` argument added. The upload tools are always listed,
+    because the Afterlife server does not know which avatar a call will name;
+    a call to an upload tool by a caller who is not the creator of the named
+    avatar is answered with a tool error.
+    """
+    any_avatar_identity = AvatarMcpIdentity(
+        assistant_id="",
+        name="the avatar",
+        description="",
+        is_public=False,
+        is_personal_avatar=False,
+        caller_may_upload=True,
+    )
+    descriptors: list[dict[str, Any]] = [
+        {
+            "name": TOOL_LIST_AVATARS,
+            "title": "List avatars",
+            "description": (
+                "List the avatars the caller can talk with: every avatar the"
+                " caller created and every public avatar. Each entry carries"
+                " the assistant_id the other tools take, the name, the"
+                " description, and whether the caller created the avatar."
+            ),
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        }
+    ]
+    for avatar_descriptor in avatar_tool_descriptors(any_avatar_identity):
+        input_schema = avatar_descriptor["inputSchema"]
+        descriptors.append(
+            {
+                **avatar_descriptor,
+                "inputSchema": {
+                    **input_schema,
+                    "properties": {
+                        "assistant_id": {
+                            "type": "string",
+                            "description": (
+                                "The assistant_id of the avatar, as returned by"
+                                f" {TOOL_LIST_AVATARS}."
+                            ),
+                        },
+                        **input_schema.get("properties", {}),
+                    },
+                    "required": ["assistant_id", *input_schema.get("required", [])],
+                },
+            }
+        )
+    return descriptors
+
+
+def afterlife_request_calls_a_tool(body: Any) -> bool:
+    """Whether the JSON-RPC body holds a ``tools/call`` request.
+
+    ``initialize`` and ``tools/list`` describe the Afterlife server and are
+    answered with no credential; only a tool call needs the account API key.
+    """
+    messages = body if isinstance(body, list) else [body]
+    return any(
+        isinstance(message, dict) and message.get("method") == "tools/call"
+        for message in messages
+    )
+
+
+async def handle_afterlife_mcp_request(
+    body: Any,
+    *,
+    resolve_avatar: AfterlifeAvatarResolver,
+    list_avatars: AfterlifeAvatarLister,
+    maximum_inline_file_bytes: int = 0,
+    icons: list[dict[str, Any]] | None = None,
+    website_url: str | None = None,
+) -> dict[str, Any] | list[dict[str, Any]] | None:
+    """Dispatch one JSON-RPC MCP message, or a batch, addressed to the Afterlife server.
+
+    ``resolve_avatar`` turns an ``assistant_id`` into the identity and the
+    backend of the avatar, and raises ``AvatarMcpBackendError`` when the caller
+    cannot reach the avatar. Returns ``None`` for a notification.
+    """
+
+    async def handle_one(message: Any) -> dict[str, Any] | None:
+        if not isinstance(message, dict):
+            return _error(
+                None, JSON_RPC_INVALID_REQUEST, "A JSON-RPC message must be an object."
+            )
+        if "id" not in message:
+            return None
+        request_id = message.get("id")
+        method = str(message.get("method") or "")
+        params = message.get("params") if isinstance(message.get("params"), dict) else {}
+        if method == "initialize":
+            return _result(
+                request_id,
+                afterlife_initialize_result(
+                    params.get("protocolVersion"), icons, website_url
+                ),
+            )
+        if method == "ping":
+            return _result(request_id, {})
+        if method == "tools/list":
+            return _result(request_id, {"tools": afterlife_tool_descriptors()})
+        if method != "tools/call":
+            return _error(
+                request_id, JSON_RPC_METHOD_NOT_FOUND, f"Unknown method: {method}"
+            )
+
+        tool_name = str(params.get("name") or "")
+        arguments = (
+            params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        )
+        offered_tool_names = {
+            descriptor["name"] for descriptor in afterlife_tool_descriptors()
+        }
+        if tool_name not in offered_tool_names:
+            return _error(
+                request_id, JSON_RPC_INVALID_PARAMS, f"Unknown tool: {tool_name}"
+            )
+        try:
+            if tool_name == TOOL_LIST_AVATARS:
+                avatars = await list_avatars()
+                listing = {"avatars": avatars}
+                return _tool_success(request_id, json.dumps(listing), listing)
+            assistant_id = str(arguments.get("assistant_id") or "").strip()
+            if not assistant_id:
+                return _tool_failure(
+                    request_id,
+                    f"assistant_id is required. Call {TOOL_LIST_AVATARS} to find"
+                    " the assistant_id of an avatar.",
+                )
+            identity, backend = await resolve_avatar(assistant_id)
+        except AvatarMcpBackendError as backend_error:
+            return _tool_failure(request_id, str(backend_error))
+        if (
+            tool_name in (TOOL_UPLOAD_MEDIA, TOOL_GET_UPLOAD_STATUS)
+            and not identity.caller_may_upload
+        ):
+            return _tool_failure(
+                request_id,
+                f"Only the creator of {identity.name} may upload media to"
+                f" {identity.name}.",
+            )
+        return await _call_tool(
+            request_id,
+            params,
+            identity=identity,
+            backend=backend,
+            maximum_inline_file_bytes=maximum_inline_file_bytes,
+        )
+
+    if isinstance(body, list):
+        if not body:
+            return _error(None, JSON_RPC_INVALID_REQUEST, "Empty batch.")
+        responses = [
+            response
+            for response in [await handle_one(message) for message in body]
+            if response is not None
+        ]
+        return responses or None
+    return await handle_one(body)

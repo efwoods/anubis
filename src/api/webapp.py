@@ -6989,37 +6989,28 @@ class _LoopbackAvatarMcpBackend:
         return self._payload_or_raise(response)
 
 
-@app.api_route("/mcp/avatar/{assistant_id}", methods=["GET", "POST", "DELETE"])
-async def avatar_mcp_server(assistant_id: str, request: Request):
-    """Streamable HTTP MCP surface that serves one avatar to an outside assistant.
+def _avatar_mcp_parse_error_response() -> JSONResponse:
+    from src.anubis.utils.avatar_mcp.server import JSON_RPC_PARSE_ERROR
 
-    A Grok bot adds ``https://<api host>/mcp/avatar/<assistant_id>`` as a custom
-    connector with the account API key in the ``API-KEY`` header (or as
-    ``Authorization: Bearer <API key>``). The MCP ``serverInfo`` carries the
-    name of the avatar and the reference image of the avatar as the icon, and
-    the tools wrap the existing message and upload routes, so uploading through
-    a Grok bot keeps every feature of uploading through the web application.
-
-    The endpoint is request/response only: the standalone ``GET`` a client
-    opens for server-pushed messages is declined with 405, which the MCP
-    specification allows.
-    """
-    if not _avatar_mcp_enabled():
-        raise HTTPException(status_code=404, detail="Not found.")
-    if request.method != "POST":
-        return JSONResponse(
-            content={"detail": "The avatar MCP endpoint accepts POST only."},
-            status_code=405,
-            headers={"Allow": "POST"},
-        )
-    from src.anubis.utils.avatar_mcp.server import (
-        JSON_RPC_PARSE_ERROR,
-        AvatarMcpIdentity,
-        avatar_icons,
-        handle_avatar_mcp_request,
+    return JSONResponse(
+        content={
+            "jsonrpc": "2.0",
+            "id": None,
+            "error": {"code": JSON_RPC_PARSE_ERROR, "message": "Parse error."},
+        },
+        status_code=400,
     )
 
-    current_user = await _resolve_avatar_mcp_caller(request)
+
+async def _avatar_mcp_identity_and_backend(
+    request: Request, current_user: dict, assistant_id: str
+):
+    """The MCP identity and the loopback backend of one avatar, for one caller.
+
+    Raises 404 when the avatar is not reachable with the API key of the caller.
+    """
+    from src.anubis.utils.avatar_mcp.server import AvatarMcpIdentity, avatar_icons
+
     assistant_id = assistant_id.strip()
     try:
         langgraph_client = get_client(headers={"API-KEY": current_user["API_KEY"]})
@@ -7028,18 +7019,6 @@ async def avatar_mcp_server(assistant_id: str, request: Request):
         raise HTTPException(
             status_code=404, detail="The avatar was not found for the API key."
         ) from assistant_error
-
-    try:
-        body = json.loads(await request.body() or b"null")
-    except ValueError:
-        return JSONResponse(
-            content={
-                "jsonrpc": "2.0",
-                "id": None,
-                "error": {"code": JSON_RPC_PARSE_ERROR, "message": "Parse error."},
-            },
-            status_code=400,
-        )
 
     metadata = assistant.get("metadata") or {}
     caller_user_id = current_user["identities"][0]["user_id"]
@@ -7067,6 +7046,131 @@ async def avatar_mcp_server(assistant_id: str, request: Request):
             getattr(app.state.context, "avatar_mcp_message_timeout_seconds", 300.0)
             or 300.0
         ),
+    )
+    return identity, backend
+
+
+@app.api_route("/afterlife/mcp", methods=["GET", "POST", "DELETE"])
+async def afterlife_mcp_server(request: Request):
+    """Streamable HTTP MCP surface named Afterlife: one address for every avatar.
+
+    An app directory lists one server address, so the Afterlife server offers
+    the avatar tools with an ``assistant_id`` argument and a ``list_avatars``
+    tool. ``initialize`` and ``tools/list`` are answered with no credential, so
+    a directory can inspect the Afterlife server; a tool call needs the account
+    API key in the ``API-KEY`` header or as ``Authorization: Bearer <API key>``.
+
+    The address is ``/afterlife/mcp`` and not ``/mcp``: ``/mcp`` is the address
+    of the Model Context Protocol endpoint built into the LangGraph API, which
+    ``AUTH_CATCH_ALL_PATTERNS`` deliberately refuses without a credential.
+    """
+    if not _avatar_mcp_enabled():
+        raise HTTPException(status_code=404, detail="Not found.")
+    if request.method != "POST":
+        return JSONResponse(
+            content={"detail": "The Afterlife MCP endpoint accepts POST only."},
+            status_code=405,
+            headers={"Allow": "POST"},
+        )
+    from src.anubis.utils.avatar_mcp.server import (
+        AvatarMcpBackendError,
+        afterlife_request_calls_a_tool,
+        handle_afterlife_mcp_request,
+    )
+
+    try:
+        body = json.loads(await request.body() or b"null")
+    except ValueError:
+        return _avatar_mcp_parse_error_response()
+
+    current_user: dict | None = None
+    if afterlife_request_calls_a_tool(body):
+        current_user = await _resolve_avatar_mcp_caller(request)
+
+    async def resolve_avatar(assistant_id: str):
+        try:
+            return await _avatar_mcp_identity_and_backend(
+                request, current_user, assistant_id
+            )
+        except HTTPException as avatar_error:
+            raise AvatarMcpBackendError(str(avatar_error.detail)) from avatar_error
+
+    async def list_avatars() -> list[dict]:
+        caller_user_id = str(current_user["identities"][0]["user_id"])
+        async with httpx.AsyncClient(
+            base_url=_loopback_base_url(request), timeout=httpx.Timeout(60.0, connect=10.0)
+        ) as loopback_client:
+            response = await loopback_client.get(
+                "/list_user_avatars", headers={"API-KEY": current_user["API_KEY"]}
+            )
+        if response.status_code >= 400:
+            raise AvatarMcpBackendError(
+                f"Neural Nexus refused the request ({response.status_code})."
+            )
+        listed_avatars: dict[str, dict] = {}
+        for assistant in response.json():
+            listed_assistant_id = str(assistant.get("assistant_id") or "")
+            if not listed_assistant_id:
+                continue
+            created_by_caller = (
+                str((assistant.get("metadata") or {}).get("user_id") or "")
+                == caller_user_id
+            )
+            earlier_entry = listed_avatars.get(listed_assistant_id)
+            listed_avatars[listed_assistant_id] = {
+                "assistant_id": listed_assistant_id,
+                "name": str(assistant.get("name") or ""),
+                "description": str(assistant.get("description") or ""),
+                "created_by_caller": created_by_caller
+                or bool(earlier_entry and earlier_entry["created_by_caller"]),
+            }
+        return list(listed_avatars.values())
+
+    payload = await handle_afterlife_mcp_request(
+        body,
+        resolve_avatar=resolve_avatar,
+        list_avatars=list_avatars,
+        maximum_inline_file_bytes=int(
+            getattr(app.state.context, "avatar_mcp_maximum_inline_file_bytes", 0) or 0
+        ),
+    )
+    if payload is None:
+        return Response(status_code=202)
+    return JSONResponse(content=payload, status_code=200)
+
+
+@app.api_route("/mcp/avatar/{assistant_id}", methods=["GET", "POST", "DELETE"])
+async def avatar_mcp_server(assistant_id: str, request: Request):
+    """Streamable HTTP MCP surface that serves one avatar to an outside assistant.
+
+    A Grok bot adds ``https://<api host>/mcp/avatar/<assistant_id>`` as a custom
+    connector with the account API key in the ``API-KEY`` header (or as
+    ``Authorization: Bearer <API key>``). The MCP ``serverInfo`` carries the
+    name of the avatar and the reference image of the avatar as the icon, and
+    the tools wrap the existing message and upload routes, so uploading through
+    a Grok bot keeps every feature of uploading through the web application.
+
+    The endpoint is request/response only: the standalone ``GET`` a client
+    opens for server-pushed messages is declined with 405, which the MCP
+    specification allows.
+    """
+    if not _avatar_mcp_enabled():
+        raise HTTPException(status_code=404, detail="Not found.")
+    if request.method != "POST":
+        return JSONResponse(
+            content={"detail": "The avatar MCP endpoint accepts POST only."},
+            status_code=405,
+            headers={"Allow": "POST"},
+        )
+    from src.anubis.utils.avatar_mcp.server import handle_avatar_mcp_request
+
+    current_user = await _resolve_avatar_mcp_caller(request)
+    try:
+        body = json.loads(await request.body() or b"null")
+    except ValueError:
+        return _avatar_mcp_parse_error_response()
+    identity, backend = await _avatar_mcp_identity_and_backend(
+        request, current_user, assistant_id
     )
     payload = await handle_avatar_mcp_request(
         body,

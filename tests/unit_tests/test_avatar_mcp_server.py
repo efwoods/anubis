@@ -297,3 +297,94 @@ async def test_a_batch_answers_the_requests_and_skips_the_notifications():
 async def test_an_unknown_method_is_a_json_rpc_error():
     response = await _call({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})
     assert response["error"]["code"] == -32601
+
+
+# --- Afterlife: one server address for every avatar ---------------------------
+
+from src.anubis.utils.avatar_mcp.server import (  # noqa: E402
+    TOOL_LIST_AVATARS,
+    afterlife_request_calls_a_tool,
+    handle_afterlife_mcp_request,
+)
+
+
+async def _afterlife_call(body, identity=None, backend=None, unreachable=False):
+    async def resolve_avatar(assistant_id):
+        if unreachable:
+            raise AvatarMcpBackendError("The avatar was not found for the API key.")
+        return identity or _identity(), backend or RecordingBackend()
+
+    async def list_avatars():
+        return [{"assistant_id": "assistant-1", "name": "Evan Woods"}]
+
+    return await handle_afterlife_mcp_request(
+        body, resolve_avatar=resolve_avatar, list_avatars=list_avatars
+    )
+
+
+@pytest.mark.asyncio
+async def test_afterlife_initialize_names_the_server_afterlife():
+    response = await _afterlife_call(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    )
+    assert response["result"]["serverInfo"]["name"] == "afterlife"
+    assert response["result"]["serverInfo"]["title"] == "Afterlife"
+
+
+@pytest.mark.asyncio
+async def test_afterlife_tools_take_an_assistant_id():
+    response = await _afterlife_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+    assert set(tools) == {
+        TOOL_LIST_AVATARS,
+        TOOL_MESSAGE_AVATAR,
+        TOOL_GET_AVATAR_PROFILE,
+        TOOL_UPLOAD_MEDIA,
+        TOOL_GET_UPLOAD_STATUS,
+    }
+    assert tools[TOOL_MESSAGE_AVATAR]["inputSchema"]["required"] == [
+        "assistant_id",
+        "message",
+    ]
+    assert "assistant_id" not in tools[TOOL_LIST_AVATARS]["inputSchema"]["properties"]
+
+
+def test_only_a_tool_call_needs_a_credential_on_afterlife():
+    assert not afterlife_request_calls_a_tool({"method": "initialize"})
+    assert not afterlife_request_calls_a_tool([{"method": "tools/list"}])
+    assert afterlife_request_calls_a_tool([{"method": "ping"}, {"method": "tools/call"}])
+
+
+@pytest.mark.asyncio
+async def test_afterlife_lists_avatars_and_messages_the_named_avatar():
+    listing = await _afterlife_call(_tool_call(TOOL_LIST_AVATARS))
+    assert listing["result"]["structuredContent"]["avatars"][0]["assistant_id"] == "assistant-1"
+
+    backend = RecordingBackend()
+    reply = await _afterlife_call(
+        _tool_call(TOOL_MESSAGE_AVATAR, {"assistant_id": "assistant-1", "message": "Hi"}),
+        backend=backend,
+    )
+    assert reply["result"]["structuredContent"]["thread_id"] == "thread-1"
+    assert backend.messages == [("Hi", None, None)]
+
+
+@pytest.mark.asyncio
+async def test_afterlife_tool_errors_for_missing_unreachable_and_not_created_avatars():
+    missing = await _afterlife_call(_tool_call(TOOL_MESSAGE_AVATAR, {"message": "Hi"}))
+    assert missing["result"]["isError"] is True
+
+    unreachable = await _afterlife_call(
+        _tool_call(TOOL_MESSAGE_AVATAR, {"assistant_id": "x", "message": "Hi"}),
+        unreachable=True,
+    )
+    assert unreachable["result"]["isError"] is True
+
+    backend = RecordingBackend()
+    refused = await _afterlife_call(
+        _tool_call(TOOL_UPLOAD_MEDIA, {"assistant_id": "assistant-1", "urls": ["https://example.com"]}),
+        identity=_identity(caller_may_upload=False),
+        backend=backend,
+    )
+    assert refused["result"]["isError"] is True
+    assert backend.uploads == []

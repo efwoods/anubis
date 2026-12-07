@@ -6817,6 +6817,281 @@ async def phone_mcp_server(
     return JSONResponse(content=payload, status_code=200)
 
 
+def _avatar_mcp_enabled() -> bool:
+    return str(
+        getattr(app.state.context, "avatar_mcp_enabled", "true") or "true"
+    ).strip().lower() not in ("false", "0", "no", "off")
+
+
+def _loopback_base_url(request: Request) -> str:
+    """Address of the API process the request arrived at, as seen from inside the process.
+
+    The avatar MCP tools call the existing message and upload routes over
+    loopback instead of re-implementing the routes, so every gate the routes
+    apply (tier, allotment, rate limit, moderation, metering) applies to a
+    tool call unchanged.
+    """
+    server_address = request.scope.get("server") or ()
+    port = server_address[1] if len(server_address) > 1 and server_address[1] else None
+    return f"http://127.0.0.1:{int(port or os.environ.get('PORT') or 8000)}"
+
+
+async def _resolve_avatar_mcp_caller(request: Request) -> dict:
+    """Resolve the account behind an avatar MCP request.
+
+    A Grok bot custom connector sends static headers, so the account API key is
+    accepted in the ``API-KEY`` header or as ``Authorization: Bearer <API key>``.
+    """
+    api_key = (request.headers.get("API-KEY") or "").strip()
+    if not api_key:
+        bearer_credentials = bearer_credentials_from_request(request)
+        api_key = (
+            bearer_credentials.credentials.strip() if bearer_credentials else ""
+        )
+    unauthorized_headers = {"WWW-Authenticate": 'Bearer realm="Neural Nexus"'}
+    if not api_key:
+        raise HTTPException(
+            status_code=401,
+            detail="Send the account API key in the API-KEY header, or as Authorization: Bearer <API key>.",
+            headers=unauthorized_headers,
+        )
+    try:
+        current_user = await get_user_with_api_key(api_key, request)
+    except HTTPException as credential_error:
+        if credential_error.status_code == 401:
+            raise HTTPException(
+                status_code=401,
+                detail=credential_error.detail,
+                headers=unauthorized_headers,
+            ) from credential_error
+        raise
+    if not current_user:
+        raise HTTPException(
+            status_code=401, detail="Invalid API key", headers=unauthorized_headers
+        )
+    return current_user
+
+
+async def _avatar_mcp_icon_source(assistant: dict) -> str | None:
+    """The reference image of the avatar as a small icon, or ``None`` with no portrait."""
+    from src.anubis.utils.avatar_mcp.server import reference_image_icon_data_uri
+    from src.anubis.utils.media_generation.reference_image import read_reference_image
+
+    assistant_id = str(assistant.get("assistant_id") or "")
+    owner_user_id = (assistant.get("metadata") or {}).get("user_id")
+    if not owner_user_id or not assistant_id:
+        return None
+    reference_image = await read_reference_image(
+        app.state.store, owner_user_id, assistant_id
+    )
+    if not reference_image:
+        return None
+    return await asyncio.to_thread(
+        reference_image_icon_data_uri, reference_image.get("reference_image_data")
+    )
+
+
+class _LoopbackAvatarMcpBackend:
+    """Avatar MCP tools carried out by the existing API routes over loopback."""
+
+    def __init__(
+        self, *, base_url: str, api_key: str, assistant_id: str, message_timeout_seconds: float
+    ) -> None:
+        self._base_url = base_url
+        self._headers = {"API-KEY": api_key}
+        self._assistant_id = assistant_id
+        self._message_timeout_seconds = message_timeout_seconds
+
+    @staticmethod
+    def _payload_or_raise(response: httpx.Response) -> dict:
+        from src.anubis.utils.avatar_mcp.server import AvatarMcpBackendError
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {"detail": response.text[:500]}
+        if response.status_code >= 400:
+            detail = payload.get("detail") if isinstance(payload, dict) else payload
+            raise AvatarMcpBackendError(
+                f"Neural Nexus refused the request ({response.status_code}): {detail}"
+            )
+        return payload if isinstance(payload, dict) else {"result": payload}
+
+    async def send_message(
+        self, message: str, thread_id: str | None, your_name: str | None
+    ) -> dict:
+        form = {"message": message, "stream": "false"}
+        if thread_id:
+            form["thread_id"] = thread_id
+        if your_name:
+            form["your_name"] = your_name
+        async with httpx.AsyncClient(
+            base_url=self._base_url,
+            timeout=httpx.Timeout(self._message_timeout_seconds, connect=10.0),
+        ) as loopback_client:
+            response = await loopback_client.post(
+                f"/message/{self._assistant_id}", data=form, headers=self._headers
+            )
+        return self._payload_or_raise(response)
+
+    async def upload_media(self, urls: list, files: list) -> dict:
+        form: list[tuple[str, str]] = [("assistant_id", self._assistant_id)]
+        form.extend(("url", url) for url in urls)
+        multipart_files = [
+            ("files", (inline_file.filename, inline_file.content, inline_file.mime_type))
+            for inline_file in files
+        ]
+        async with httpx.AsyncClient(
+            base_url=self._base_url, timeout=httpx.Timeout(120.0, connect=10.0)
+        ) as loopback_client:
+            response = await loopback_client.post(
+                "/update_avatar_identity_with_media",
+                data=form,
+                files=multipart_files or None,
+                headers=self._headers,
+            )
+        return self._payload_or_raise(response)
+
+    async def upload_status(self, job_id: str) -> dict:
+        from urllib.parse import quote
+
+        async with httpx.AsyncClient(
+            base_url=self._base_url, timeout=httpx.Timeout(30.0, connect=10.0)
+        ) as loopback_client:
+            response = await loopback_client.get(
+                f"/media_job/{quote(job_id, safe='')}", headers=self._headers
+            )
+        return self._payload_or_raise(response)
+
+
+@app.api_route("/mcp/avatar/{assistant_id}", methods=["GET", "POST", "DELETE"])
+async def avatar_mcp_server(assistant_id: str, request: Request):
+    """Streamable HTTP MCP surface that serves one avatar to an outside assistant.
+
+    A Grok bot adds ``https://<api host>/mcp/avatar/<assistant_id>`` as a custom
+    connector with the account API key in the ``API-KEY`` header (or as
+    ``Authorization: Bearer <API key>``). The MCP ``serverInfo`` carries the
+    name of the avatar and the reference image of the avatar as the icon, and
+    the tools wrap the existing message and upload routes, so uploading through
+    a Grok bot keeps every feature of uploading through the web application.
+
+    The endpoint is request/response only: the standalone ``GET`` a client
+    opens for server-pushed messages is declined with 405, which the MCP
+    specification allows.
+    """
+    if not _avatar_mcp_enabled():
+        raise HTTPException(status_code=404, detail="Not found.")
+    if request.method != "POST":
+        return JSONResponse(
+            content={"detail": "The avatar MCP endpoint accepts POST only."},
+            status_code=405,
+            headers={"Allow": "POST"},
+        )
+    from src.anubis.utils.avatar_mcp.server import (
+        JSON_RPC_PARSE_ERROR,
+        AvatarMcpIdentity,
+        avatar_icons,
+        handle_avatar_mcp_request,
+    )
+
+    current_user = await _resolve_avatar_mcp_caller(request)
+    assistant_id = assistant_id.strip()
+    try:
+        langgraph_client = get_client(headers={"API-KEY": current_user["API_KEY"]})
+        assistant = await langgraph_client.assistants.get(assistant_id=assistant_id)
+    except Exception as assistant_error:  # noqa: BLE001 - reported as not found
+        raise HTTPException(
+            status_code=404, detail="The avatar was not found for the API key."
+        ) from assistant_error
+
+    try:
+        body = json.loads(await request.body() or b"null")
+    except ValueError:
+        return JSONResponse(
+            content={
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": JSON_RPC_PARSE_ERROR, "message": "Parse error."},
+            },
+            status_code=400,
+        )
+
+    metadata = assistant.get("metadata") or {}
+    caller_user_id = current_user["identities"][0]["user_id"]
+    is_public = metadata.get("is_public") is True
+    icon_source = await _avatar_mcp_icon_source(assistant)
+    public_icon_url = (
+        f"{str(request.base_url).rstrip('/')}/mcp/avatar/{assistant_id}/icon"
+        if is_public
+        else None
+    )
+    identity = AvatarMcpIdentity(
+        assistant_id=assistant_id,
+        name=str(assistant.get("name") or "Avatar"),
+        description=str(assistant.get("description") or ""),
+        is_public=is_public,
+        is_personal_avatar=metadata.get("is_personal_avatar_of_creator") is True,
+        caller_may_upload=str(metadata.get("user_id") or "") == str(caller_user_id),
+        icons=avatar_icons(icon_source, public_icon_url),
+    )
+    backend = _LoopbackAvatarMcpBackend(
+        base_url=_loopback_base_url(request),
+        api_key=current_user["API_KEY"],
+        assistant_id=assistant_id,
+        message_timeout_seconds=float(
+            getattr(app.state.context, "avatar_mcp_message_timeout_seconds", 300.0)
+            or 300.0
+        ),
+    )
+    payload = await handle_avatar_mcp_request(
+        body,
+        identity=identity,
+        backend=backend,
+        maximum_inline_file_bytes=int(
+            getattr(app.state.context, "avatar_mcp_maximum_inline_file_bytes", 0) or 0
+        ),
+    )
+    if payload is None:
+        return Response(status_code=202)
+    return JSONResponse(content=payload, status_code=200)
+
+
+@app.get("/mcp/avatar/{assistant_id}/icon")
+async def avatar_mcp_icon(assistant_id: str, request: Request):
+    """The reference image of a PUBLIC avatar as a 256-pixel PNG, for MCP clients.
+
+    An MCP client fetches an icon address with no credential, so the route
+    serves only a public avatar, whose portrait an anonymous visitor can
+    already read through ``GET /avatar_reference_image``.
+    """
+    from src.anubis.utils.avatar_mcp.server import icon_png_bytes
+
+    if not _avatar_mcp_enabled():
+        raise HTTPException(status_code=404, detail="Not found.")
+    try:
+        langgraph_client = get_client(
+            headers={"API-KEY": app.state.context.anonymous_api_key}
+        )
+        assistant = await langgraph_client.assistants.get(
+            assistant_id=assistant_id.strip()
+        )
+    except Exception as assistant_error:  # noqa: BLE001 - reported as not found
+        raise HTTPException(status_code=404, detail="Not found.") from assistant_error
+    if (assistant.get("metadata") or {}).get("is_public") is not True:
+        raise HTTPException(status_code=404, detail="Not found.")
+    icon_source = await _avatar_mcp_icon_source(assistant)
+    if icon_source and icon_source.startswith(("http://", "https://")):
+        return RedirectResponse(icon_source)
+    icon_bytes = icon_png_bytes(icon_source)
+    if not icon_bytes:
+        raise HTTPException(status_code=404, detail="Not found.")
+    return Response(
+        content=icon_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 @app.post("/phone_calls/{call_id}/listen")
 async def listen_to_phone_call(
     request: Request,

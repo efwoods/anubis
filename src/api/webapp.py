@@ -1277,12 +1277,21 @@ async def _meter_stopped_turn(
     )
 
 
+# Stamped ``True`` on a thread that an ambient observation opened, and
+# ``False`` by the first turn that leaves something a reader can see. A
+# companion that only looks (hidden webcam / screen observations the avatar
+# ignored) otherwise leaves a thread whose transcript is empty, and the
+# listing of conversations showed that thread as a blank conversation.
+AMBIENT_ONLY_THREAD_KEY = "ambient_only"
+
+
 def _thread_metadata_updates(
     *,
     user_id: str,
     assistant_id: str,
     thread_id: str,
     conversation_title_value: str | None,
+    visible_turn: bool = False,
 ) -> dict:
     """Build the thread_metadata keys one ``/message`` turn owns.
 
@@ -1298,6 +1307,8 @@ def _thread_metadata_updates(
         "assistant_id": assistant_id,
         "most_recent_message": datetime.now(UTC).isoformat(),
     }
+    if visible_turn:
+        updates[AMBIENT_ONLY_THREAD_KEY] = False
     caller_title = (conversation_title_value or "").strip()
     if caller_title and caller_title != thread_id:
         updates["conversation_title"] = caller_title
@@ -1390,6 +1401,7 @@ async def _finalize_stopped_turn(
     start_time_ns: int,
     meter_inline: bool = True,
     discard_observation_id: str | None = None,
+    ambient_turn: bool = False,
 ) -> dict:
     """Close out a reply that ended before the avatar finished.
 
@@ -1435,6 +1447,9 @@ async def _finalize_stopped_turn(
                 assistant_id=assistant_id,
                 thread_id=thread_id,
                 conversation_title_value=conversation_title_value,
+                # A stopped observation leaves nothing to read unless the
+                # avatar had begun to answer it.
+                visible_turn=not ambient_turn or bool(partial_text.strip()),
             ),
         )
     except Exception:  # noqa: BLE001 - metadata is a convenience, the stop is not
@@ -1596,6 +1611,7 @@ async def _finalize_refused_turn(
                 assistant_id=assistant_id,
                 thread_id=thread_id,
                 conversation_title_value=conversation_title_value,
+                visible_turn=True,
             ),
         )
     except Exception:  # noqa: BLE001 - metadata is a convenience, the refusal is not
@@ -2249,6 +2265,7 @@ async def message_graph_sse(
                 discard_observation_id=(
                     human_message.id if ambient and ambient_decision is None else None
                 ),
+                ambient_turn=ambient,
                 **stopped_turn_arguments,
             )
         )
@@ -2332,6 +2349,7 @@ async def message_graph_sse(
                 discard_observation_id=(
                     human_message.id if ambient and ambient_decision is None else None
                 ),
+                ambient_turn=ambient,
                 **stopped_turn_arguments,
             )
         finally:
@@ -2360,6 +2378,8 @@ async def message_graph_sse(
             assistant_id=assistant_id,
             thread_id=thread_id,
             conversation_title_value=conversation_title_value,
+            # An observation the avatar ignored adds nothing a reader can see.
+            visible_turn=not ambient or last_ai is not None,
         ),
     )
 
@@ -10350,6 +10370,10 @@ async def message_avatar(
             "thread_metadata": {"user_id": user_id, "assistant_id": assistant_id},
             "graph_id": "Anubis",
         }
+        if ambient:
+            # Opened by a hidden observation: kept out of the listing of
+            # conversations until a turn leaves something a reader can see.
+            thread_metadata["thread_metadata"][AMBIENT_ONLY_THREAD_KEY] = True
         # create thread_id
         try:
             langgraph_client = get_client(headers=langgraph_client_headers)
@@ -10671,6 +10695,10 @@ async def message_avatar(
             assistant_id=assistant_id,
             thread_id=thread_id,
             conversation_title_value=conversation_title_data,
+            visible_turn=(
+                not ambient
+                or getattr(result["messages"][-1], "type", None) == "ai"
+            ),
         ),
     )
 
@@ -11168,6 +11196,28 @@ CONVERSATION_LISTING_DEFAULT_LIMIT = 100
 CONVERSATION_LISTING_MAXIMUM_LIMIT = 1000
 
 
+def _without_ambient_only_threads(threads: Any) -> Any:
+    """Drop threads that hold nothing but hidden ambient observations.
+
+    Such a thread has an empty transcript, so listing the thread shows a blank
+    conversation. The thread itself is kept: the next typed or spoken turn on
+    the thread clears the stamp and the conversation is listed from then on.
+    """
+    if not isinstance(threads, list):
+        return threads
+    return [
+        thread
+        for thread in threads
+        if not (
+            isinstance(thread, dict)
+            and ((thread.get("metadata") or {}).get("thread_metadata") or {}).get(
+                AMBIENT_ONLY_THREAD_KEY
+            )
+            is True
+        )
+    ]
+
+
 @app.get("/conversations")
 async def get_all_conversations(
     request: Request,
@@ -11206,7 +11256,7 @@ async def get_all_conversations(
             sort_by="updated_at",
             sort_order="desc",
         )
-        return JSONResponse(threads)
+        return JSONResponse(_without_ambient_only_threads(threads))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Error loading threads: {exc}")
 

@@ -1,7 +1,7 @@
 """The message path's dollar cost is derived from the configured per-token rates.
 
 ``MODEL_PROMPT_COST`` / ``MODEL_COMPLETION_COST`` were declared but never read, so
-every reply reached the Prometheus cost counter and ``api_metrics.cost_usd`` as 0.
+every reply reached ``api_metrics.cost_usd`` as 0.
 ``_attach_token_usage_metadata`` now folds them into ``response_metadata["total_cost"]``.
 """
 

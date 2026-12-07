@@ -38,7 +38,6 @@ dependencies = [
     "nltk>=3.9.3",
     "openai>=2.24.0",
     "pandas>=2.3.3",
-    "prometheus-client>=0.25.0",
     "pronouncing>=0.2.0",
     "psycopg[binary]>=3.3.0",
     "psycopg-pool>=3.3.0",

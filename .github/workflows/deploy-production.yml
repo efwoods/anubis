@@ -1,0 +1,65 @@
+name: deploy-production
+
+# Deploys the Anubis API to the EC2 instance on every push to main (a merged
+# pull request is a push to main). A GitHub-hosted job signs in to AWS through
+# OpenID Connect and asks AWS Systems Manager Run Command to run
+# scripts/deploy.sh on the EC2 instance: no stored AWS keys, no open SSH port,
+# and no self-hosted runner on a public repository.
+# One-time setup: DEPLOY.md, section 4.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      INSTANCE_IDENTIFIER: ${{ secrets.EC2_INSTANCE_ID }}
+      DEPLOY_COMMAND: /opt/anubis/scripts/deploy.sh ${{ github.sha }}
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Run the deploy script on the EC2 instance
+        run: |
+          command_identifier=$(aws ssm send-command \
+            --instance-ids "$INSTANCE_IDENTIFIER" \
+            --document-name AWS-RunShellScript \
+            --comment "deploy $GITHUB_REPOSITORY $GITHUB_SHA" \
+            --parameters "commands=[\"$DEPLOY_COMMAND\"],executionTimeout=[\"3600\"]" \
+            --query Command.CommandId --output text)
+          echo "Run Command identifier: $command_identifier"
+
+          while true; do
+            command_status=$(aws ssm get-command-invocation \
+              --command-id "$command_identifier" --instance-id "$INSTANCE_IDENTIFIER" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            case "$command_status" in
+              Pending|InProgress|Delayed) sleep 15 ;;
+              *) break ;;
+            esac
+          done
+
+          aws ssm get-command-invocation \
+            --command-id "$command_identifier" --instance-id "$INSTANCE_IDENTIFIER" \
+            --query StandardOutputContent --output text | tail -n 40
+          if [ "$command_status" != "Success" ]; then
+            echo "Deploy finished with status: $command_status" >&2
+            aws ssm get-command-invocation \
+              --command-id "$command_identifier" --instance-id "$INSTANCE_IDENTIFIER" \
+              --query StandardErrorContent --output text >&2
+            exit 1
+          fi

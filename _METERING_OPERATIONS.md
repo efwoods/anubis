@@ -83,9 +83,3 @@ billing-portal session per request in both test and live modes.
 4. `POST /cancel_subscription` → confirm `cancel_at_period_end: true`, then
    `POST /reactivate_subscription` to keep the account, or let the cancellation
    stand and refund the invoice from the Dashboard.
-
-## 7. Prometheus note
-
-The production `/metrics` route is shadowed by the langgraph platform's own
-metrics server; if the Grafana token/cost panels stay empty, point the
-Prometheus scrape target at the FastAPI app's metrics port directly.

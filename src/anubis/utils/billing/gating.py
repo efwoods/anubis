@@ -126,14 +126,17 @@ def resolve_tier(user: Mapping[str, Any] | None) -> SubscriptionTier:
     falling back to a top-level ``app_metadata.tier`` and finally to free. Any
     unknown or malformed value coerces to free via ``tier_from_value``.
 
-    The administrator account is the one exemption: the administrator account
-    always resolves to ``ADMINISTRATOR_TIER`` (see
-    ``is_tier_exempt_administrator``).
+    Two exemptions exist. The administrator account always resolves to
+    ``ADMINISTRATOR_TIER`` (see ``is_tier_exempt_administrator``), and an account
+    listed in ``TIER_EXEMPT_ACCOUNT_IDENTIFIERS`` always resolves to
+    ``TIER_EXEMPT_ACCOUNT_TIER`` (see ``is_tier_exempt_account``).
     """
     if is_anonymous_user(user):
         return SubscriptionTier.FREE
     if is_tier_exempt_administrator(user):
         return ADMINISTRATOR_TIER
+    if is_tier_exempt_account(user):
+        return TIER_EXEMPT_ACCOUNT_TIER
     app_metadata = (user or {}).get("app_metadata") or {}
     subscription_status = app_metadata.get("subscription_status") or {}
     stored_tier = subscription_status.get("tier") or app_metadata.get("tier")
@@ -165,6 +168,51 @@ def is_tier_exempt_administrator(user: Mapping[str, Any] | None) -> bool:
     if not user or user.get("email_verified") is not True:
         return False
     return is_never_charged_account(user)
+
+
+# The tier an account listed in TIER_EXEMPT_ACCOUNT_IDENTIFIERS always holds,
+# whatever Stripe recorded.
+TIER_EXEMPT_ACCOUNT_TIER = SubscriptionTier.PREMIUM
+
+# The configured TIER_EXEMPT_ACCOUNT_IDENTIFIERS list, read once per process
+# because resolve_tier runs on every gated request.
+_tier_exempt_account_identifiers_cache: dict[str, str] = {}
+
+
+def _tier_exempt_account_identifiers() -> str:
+    """Return the configured ``TIER_EXEMPT_ACCOUNT_IDENTIFIERS`` list."""
+    if "configured" not in _tier_exempt_account_identifiers_cache:
+        context = GlobalContext()
+        _tier_exempt_account_identifiers_cache["configured"] = str(
+            getattr(context, "tier_exempt_account_identifiers", None) or ""
+        )
+    return _tier_exempt_account_identifiers_cache["configured"]
+
+
+def is_tier_exempt_account(user: Mapping[str, Any] | None) -> bool:
+    """Return whether ``user`` is listed in ``TIER_EXEMPT_ACCOUNT_IDENTIFIERS``.
+
+    A listed account always resolves to ``TIER_EXEMPT_ACCOUNT_TIER`` and so
+    passes every HTTP 403 tier-capability gate without holding a subscription.
+    The list exists for the ``free_key`` account
+    (``free_key@neuralnexus.site``), whose API key drives the Minecraft
+    companion: the Pro subscription of the ``free_key`` account was canceled,
+    the stored tier fell to free, and ``POST /speak`` refused the Minecraft
+    companion with 403 on 2026-12-06, so the avatar on the Minecraft server went
+    silent. Evan's decision (2026-12-06): the ``free_key`` account is allowed
+    free usage.
+
+    ``TIER_EXEMPT_ACCOUNT_IDENTIFIERS`` grants capabilities only. Listing the
+    same account in ``UNRESTRICTED_METERED_ACCOUNT_IDENTIFIERS`` as well lifts
+    the HTTP 402 allotment refusal and the HTTP 429 token rate limit; the two
+    lists stay separate so an unrestricted demonstration account can still
+    demonstrate the tier the demonstration account really holds.
+
+    Matching follows ``is_unrestricted_metered_account``: a verified email
+    address, the prefixed ``auth0|<subject>`` user id, or the bare subject.
+    Anonymous requesters and unverified email addresses never match.
+    """
+    return is_unrestricted_metered_account(user, _tier_exempt_account_identifiers())
 
 
 def user_has_capability(

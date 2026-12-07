@@ -2966,6 +2966,30 @@ class GlobalContext:
         },
     )
 
+    tier_exempt_account_identifiers: str = field(
+        default=None,
+        metadata={
+            "description": (
+                "Comma-separated identifiers of accounts that always resolve to "
+                "the premium tier, whatever subscription Stripe recorded, so a "
+                "listed account passes every HTTP 403 tier-capability gate "
+                "(cloned-voice speech on POST /speak, uploads, adapter training) "
+                "without subscribing. The list exists for the free_key account "
+                "(free_key@neuralnexus.site), whose API key drives the Minecraft "
+                "companion. The list grants capabilities only: the HTTP 402 "
+                "allotment refusal and the HTTP 429 token rate limit are lifted "
+                "by listing the same account in "
+                "unrestricted_metered_account_identifiers as well. An entry is "
+                "preferably the account's email address, matched only when the "
+                "email address is verified; the prefixed 'auth0|<subject>' user "
+                "id and the bare subject are accepted too. Anonymous requesters "
+                "never match. The list is honored in production. Leave EMPTY "
+                "unless an account is genuinely intended to use paid "
+                "capabilities without paying."
+            )
+        },
+    )
+
     anonymous_user_id: str = field(
         default=None,
         metadata={

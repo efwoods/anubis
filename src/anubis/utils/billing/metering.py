@@ -15,7 +15,7 @@ the report succeeded, so callers can fire-and-forget.
 
 This module also owns the ``api_metrics`` Postgres table described in ``CLAUDE.md``
 — one row per billed operation capturing tokens, cost, latency, model, and
-inference type — which feeds the Grafana token/cost panels and lets us reconcile
+inference type — which lets us reconcile
 our own accounting against Stripe invoices.
 """
 

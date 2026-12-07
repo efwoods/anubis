@@ -199,7 +199,7 @@ def describe_api_key_for_logging(api_key: Optional[str]) -> str:
     These log lines exist to answer one question while debugging a provider
     call: was a key configured for this model, and roughly which one. Printing
     the key answered that question and also published a live secret to anyone
-    who could read the container logs — ``docker logs``, Grafana, or a support
+    who could read the container logs — ``docker logs`` or a support
     bundle. The last four characters are enough to tell two configured keys
     apart, and are not enough to authenticate with.
 
@@ -453,7 +453,7 @@ def init_chat_model_unbound(
             api_key=api_key,
             # Include token usage on the final streamed chunk so per-turn
             # usage_metadata reaches the metering layer (Stripe billing meters,
-            # api_metrics rows, Prometheus counters). Without stream_options the
+            # api_metrics rows). Without stream_options the
             # OpenAI streaming API omits usage entirely. Only set for the real
             # OpenAI endpoint: OpenAI-compatible providers (META/Llama) may
             # reject the stream_options parameter.

@@ -324,6 +324,16 @@ Use ~/.claude/skills/gstack/... for gstack file paths (the global path). -->
 
 when adding environment variables, include the environment variable in the .env.example without any set values.
 
+# three key offerings of Neural Nexus
+
+Neural Nexus sells three offerings, and every feature should serve at least one of the three offerings:
+
+1. **Easy personality creation** — simple automation of personality curation. A person names a subject or uploads media, and Neural Nexus gathers, classifies, verifies, and organizes the identity of the subject with no manual curation (`POST /create_avatar`, deep research, `process_media_graph`).
+2. **High-quality responses** — provably authentic responses: mimicry of an individual grounded in the content of the individual, with authenticity measured instead of asserted (`response_metadata["authenticity_distances"]`, the transcript evaluation).
+3. **Discoverable insights** — revealing the insights latent in personal data (the psychological profile, the analyzed traits, the activity review, the reports).
+
+**Distribution direction (Evan, 2026-12-06):** the Grok bot has taken off and already carries the majority of comparable features, so Neural Nexus should reach people as a "pstack" or another integration with the Grok bot. The integration with the Grok bot is not built, and the form of the integration is undecided.
+
 # five main pillars/levers to maximize authenticity
 
 1. increase the amount of data collected

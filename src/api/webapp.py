@@ -6836,6 +6836,31 @@ def _loopback_base_url(request: Request) -> str:
     return f"http://127.0.0.1:{int(port or os.environ.get('PORT') or 8000)}"
 
 
+def _public_base_url(request: Request) -> str:
+    """Address of the API as the outside caller reached the API.
+
+    Behind the production proxy the request arrives as plain ``http``, so
+    ``request.base_url`` would advertise an ``http`` address to a caller who
+    used ``https``. The forwarded scheme is preferred, and a host that is not
+    a loopback host is advertised as ``https``.
+    """
+    host = (
+        request.headers.get("x-forwarded-host")
+        or request.headers.get("host")
+        or request.url.netloc
+    ).split(",")[0].strip()
+    forwarded_scheme = (
+        (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    )
+    hostname = host.rsplit(":", 1)[0].strip("[]")
+    is_loopback_host = hostname in ("localhost", "127.0.0.1", "::1", "host.docker.internal")
+    if forwarded_scheme in ("http", "https"):
+        scheme = forwarded_scheme
+    else:
+        scheme = request.url.scheme if is_loopback_host else "https"
+    return f"{scheme}://{host}"
+
+
 async def _resolve_avatar_mcp_caller(request: Request) -> dict:
     """Resolve the account behind an avatar MCP request.
 
@@ -7021,7 +7046,7 @@ async def avatar_mcp_server(assistant_id: str, request: Request):
     is_public = metadata.get("is_public") is True
     icon_source = await _avatar_mcp_icon_source(assistant)
     public_icon_url = (
-        f"{str(request.base_url).rstrip('/')}/mcp/avatar/{assistant_id}/icon"
+        f"{_public_base_url(request)}/mcp/avatar/{assistant_id}/icon"
         if is_public
         else None
     )

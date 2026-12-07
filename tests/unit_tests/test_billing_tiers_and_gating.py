@@ -839,6 +839,75 @@ class TestEnforceTierCapability:
             )
         assert refusal.value.status_code == 403
 
+    @staticmethod
+    def _configure_tier_exempt_accounts(monkeypatch, configured: str) -> None:
+        from src.anubis.utils.billing import gating
+
+        monkeypatch.setitem(
+            gating._tier_exempt_account_identifiers_cache, "configured", configured
+        )
+
+    @staticmethod
+    def _free_key_account() -> dict:
+        return {
+            "user_id": "auth0|6a64d1ef4e063740350632ae",
+            "email": "free_key@neuralnexus.site",
+            "email_verified": True,
+            "identities": [{"user_id": "6a64d1ef4e063740350632ae"}],
+            "app_metadata": {
+                "subscription_status": {"tier": "free", "status": "canceled"},
+            },
+        }
+
+    def test_tier_exempt_account_on_the_free_tier_passes_every_capability(
+        self, monkeypatch
+    ) -> None:
+        # The Pro subscription of the free_key account was canceled, and POST
+        # /speak refused the Minecraft companion with 403 on 2026-12-06.
+        from src.api.webapp import enforce_tier_capability
+
+        self._configure_administrator(monkeypatch, "")
+        self._configure_tier_exempt_accounts(
+            monkeypatch, "Free_Key@neuralnexus.site"
+        )
+        for capability in TierCapability:
+            assert (
+                enforce_tier_capability(self._free_key_account(), capability)
+                is SubscriptionTier.PREMIUM
+            )
+
+    def test_unverified_claim_on_a_tier_exempt_email_gains_no_capability(
+        self, monkeypatch
+    ) -> None:
+        from fastapi import HTTPException
+
+        from src.api.webapp import enforce_tier_capability
+
+        self._configure_administrator(monkeypatch, "")
+        self._configure_tier_exempt_accounts(monkeypatch, "free_key@neuralnexus.site")
+        unverified_account = self._free_key_account()
+        unverified_account["email_verified"] = False
+        unverified_account["user_id"] = "auth0|another_subject"
+        unverified_account["identities"] = [{"user_id": "another_subject"}]
+        with pytest.raises(HTTPException) as refusal:
+            enforce_tier_capability(
+                unverified_account, TierCapability.AUDIO_RESPONSES
+            )
+        assert refusal.value.status_code == 403
+
+    def test_an_empty_tier_exempt_list_exempts_no_account(self, monkeypatch) -> None:
+        from fastapi import HTTPException
+
+        from src.api.webapp import enforce_tier_capability
+
+        self._configure_administrator(monkeypatch, "")
+        self._configure_tier_exempt_accounts(monkeypatch, "")
+        with pytest.raises(HTTPException) as refusal:
+            enforce_tier_capability(
+                self._free_key_account(), TierCapability.AUDIO_RESPONSES
+            )
+        assert refusal.value.status_code == 403
+
     def test_free_tier_is_refused_the_upload_capability(self, monkeypatch) -> None:
         from fastapi import HTTPException
 

@@ -243,10 +243,13 @@ def enforce_tier_capability(
     resolve to free and therefore reach only the message capability. Returns the
     resolved tier so callers can reuse it without recomputing.
 
-    Every tier keeps its own feature set here, with ONE exemption: the
-    administrator account always resolves to the premium tier inside
-    ``resolve_tier`` (``is_tier_exempt_administrator``), because the
-    administrator account is never charged and so can never subscribe. An account
+    Every tier keeps its own feature set here, with TWO exemptions, both inside
+    ``resolve_tier``: the administrator account always resolves to the premium
+    tier (``is_tier_exempt_administrator``), because the administrator account
+    is never charged and so can never subscribe, and an account listed in
+    ``TIER_EXEMPT_ACCOUNT_IDENTIFIERS`` always resolves to the premium tier
+    (``is_tier_exempt_account``), which is how the ``free_key`` account behind
+    the Minecraft companion keeps cloned-voice speech. An account
     listed in ``UNRESTRICTED_METERED_ACCOUNT_IDENTIFIERS`` is uncapped WITHIN the
     tier the account holds — the allotment and the rate limit stop applying — but
     the tier still decides which capabilities exist at all, so a listed account on

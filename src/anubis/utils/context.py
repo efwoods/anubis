@@ -1082,6 +1082,27 @@ class GlobalContext:
         },
     )
 
+    avatar_mcp_enabled: str = field(
+        default="true",
+        metadata={
+            "description": "Whether POST /mcp/avatar/{assistant_id} serves an avatar to an outside Model Context Protocol client such as a Grok bot. The endpoint authenticates with the account API key and wraps the existing message and upload routes, so tier gating, moderation and metering are unchanged. Set to false to answer 404. Env AVATAR_MCP_ENABLED."
+        },
+    )
+
+    avatar_mcp_maximum_inline_file_bytes: int = field(
+        default=26214400,
+        metadata={
+            "description": "Maximum total decoded bytes of the base64 files one upload_media tool call may carry through POST /mcp/avatar/{assistant_id} (default 25 MiB). A larger file is uploaded by giving a web address in the urls argument. Env AVATAR_MCP_MAXIMUM_INLINE_FILE_BYTES."
+        },
+    )
+
+    avatar_mcp_message_timeout_seconds: float = field(
+        default=300.0,
+        metadata={
+            "description": "Maximum seconds one message_avatar tool call through POST /mcp/avatar/{assistant_id} waits for the reply of the avatar. Env AVATAR_MCP_MESSAGE_TIMEOUT_SECONDS."
+        },
+    )
+
     mcp_connector_probe_timeout_seconds: float = field(
         default=20.0,
         metadata={

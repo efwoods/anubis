@@ -231,7 +231,6 @@ def build_adapter_chat_model(
         model=assistant_id,
         base_url=f"{adapter_server_base_url(context)}/v1",
         api_key=user_api_key,
-        # temperature=0.1,
         top_p=0.1,
         stream_usage=True,
         timeout=adapter_server_timeout_seconds(context),

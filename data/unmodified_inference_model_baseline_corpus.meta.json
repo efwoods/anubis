@@ -1,19 +1,16 @@
 {
-  "baseline_response_threshold": 46.23839416901634,
+  "baseline_response_threshold": 44.264258865801,
   "conversation_count": 161,
   "feature_width": 28,
-  "generated_at": "2026-11-29T01:45:59+00:00",
-  "inference_sampling_parameters": {
-    "reasoning_effort": "none"
-  },
-  "key_phrase_count": 7,
+  "generated_at": "2026-12-04T23:16:59+00:00",
+  "key_phrase_count": 5,
   "model": "gpt-6-luna",
   "model_completion_cost": "0.0000005",
   "model_prompt_cost": "0.0000001",
   "model_provider": "OPEN_AI",
   "question_count": 161,
   "row_count": 161,
-  "schema_version": 2,
+  "schema_version": 1,
   "scikit_learn_version": "1.9.0",
   "shap_version": "0.52.0",
   "style_feature_vector_version": 4,

@@ -146,29 +146,36 @@ def text_inference_record(context: GlobalContext | None = None) -> dict[str, Any
     }
 
 
+# No call sends ``temperature``. gpt-6-luna answers a request carrying
+# ``temperature=0.1`` with HTTP 400 "Unsupported value: 'temperature' does not
+# support 0.1 with this model. Only the default (1) value is supported" (observed
+# 2026-12-04), so every model runs at its vendor default temperature.
+#
 # Inference models that reject the ``top_p`` sampling parameter: OpenAI answers
 # every request with HTTP 400 "Unsupported parameter: 'top_p' is not supported
-# with this model" (first observed for gpt-5.6-luna on 2026-09-03 and carried
-# over to gpt-6-luna). Matched by prefix on MODEL so point releases stay covered.
-TOP_P_UNSUPPORTED_MODEL_PREFIXES = ("gpt-6-luna",)
+# with this model" (observed for gpt-5.6-luna on 2026-09-03 and for gpt-6-luna on
+# 2026-12-04). Matched by prefix on MODEL so point releases stay covered.
+TOP_P_UNSUPPORTED_MODEL_PREFIXES = ("gpt-5.6-luna", "gpt-6-luna")
 # Inference models that only accept function tools on the chat-completions
 # endpoint when reasoning is switched off: OpenAI answers a tool-bound request
 # with HTTP 400 "Function tools with reasoning_effort are not supported for
-# gpt-6-luna in /v1/chat/completions. To use function tools, use /v1/responses
+# gpt-5.6-luna in /v1/chat/completions. To use function tools, use /v1/responses
 # or set reasoning_effort to 'none'" (observed 2026-09-03; the default effort,
-# and 'low', both fail). Every avatar turn binds the identity tools, so these
-# models are always called with reasoning_effort='none'.
-REASONING_EFFORT_NONE_MODEL_PREFIXES = ("gpt-6-luna",)
+# and 'low', both fail; gpt-6-luna answers the same way, observed 2026-12-04).
+# Every avatar turn binds the identity tools, so these models are always called
+# with reasoning_effort='none'.
+REASONING_EFFORT_NONE_MODEL_PREFIXES = ("gpt-5.6-luna", "gpt-6-luna")
 
 
 def openai_sampling_parameters(model_name: str | None) -> dict[str, Any]:
     """Return the per-model ``ChatOpenAI`` keyword arguments the inference path sends.
 
-    ``temperature`` is not sent to any model since the gpt-6-luna upgrade of
-    2026-11-28 (``temperature=0.1`` was sent before that date). ``top_p=0.1`` is
-    kept wherever the model accepts ``top_p``; a model in
-    :data:`TOP_P_UNSUPPORTED_MODEL_PREFIXES` receives no ``top_p``, since sending
-    ``top_p`` fails the whole call rather than being ignored; for a model in
+    ``temperature`` is not sent to any model, so every model runs at the vendor
+    default temperature (``temperature=0.1`` was sent before the gpt-6-luna
+    upgrade of 2026-11-28). ``top_p=0.1`` is kept wherever the model accepts
+    ``top_p``; a model in :data:`TOP_P_UNSUPPORTED_MODEL_PREFIXES` receives no
+    ``top_p``, since sending ``top_p`` fails the whole call rather than being
+    ignored; for a model in
     :data:`REASONING_EFFORT_NONE_MODEL_PREFIXES` ``reasoning_effort="none"`` is
     added so tool-bound calls stay on the chat-completions endpoint.
 

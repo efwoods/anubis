@@ -1,11 +1,13 @@
-"""``init_model`` must send each model only the sampling parameters the model accepts.
+"""``init_model`` must not send a sampling parameter the model rejects.
 
-Luna models answer every request carrying ``top_p`` with HTTP 400, which
+gpt-5.6-luna answers every request carrying ``top_p`` with HTTP 400, which
 silently broke the baseline retrain (every generation call failed) and would
-break every avatar reply the moment MODEL pointed at a luna model.
-``temperature`` is not sent to any model since the gpt-6-luna upgrade of
-2026-11-28.
+break every avatar reply the moment MODEL pointed at luna. gpt-6-luna rejects
+``top_p`` the same way and also rejects ``temperature=0.1``, so ``temperature``
+is never sent to any model.
 """
+
+import pytest
 
 from src.anubis.utils.model import (
     REASONING_EFFORT_NONE_MODEL_PREFIXES,
@@ -14,26 +16,30 @@ from src.anubis.utils.model import (
 )
 
 
-def test_models_that_accept_top_p_receive_top_p_and_no_temperature():
+@pytest.mark.parametrize(
+    "model_name",
+    ["gpt-5.4-nano", "gpt-5-nano", "gpt-5.6-luna", "gpt-6-luna", None, "  "],
+)
+def test_temperature_is_never_sent(model_name):
+    assert "temperature" not in openai_sampling_parameters(model_name)
+
+
+def test_models_that_accept_top_p_keep_top_p():
     assert openai_sampling_parameters("gpt-5.4-nano") == {"top_p": 0.1}
     assert openai_sampling_parameters("gpt-5-nano") == {"top_p": 0.1}
 
 
-def test_luna_receives_reasoning_off_and_neither_temperature_nor_top_p():
+@pytest.mark.parametrize("luna_model_prefix", ["gpt-5.6-luna", "gpt-6-luna"])
+def test_luna_receives_reasoning_off_and_no_top_p(luna_model_prefix):
     """Luna rejects top_p outright and rejects tool-bound calls unless reasoning is off."""
-    assert "gpt-6-luna" in TOP_P_UNSUPPORTED_MODEL_PREFIXES
-    assert "gpt-6-luna" in REASONING_EFFORT_NONE_MODEL_PREFIXES
+    assert luna_model_prefix in TOP_P_UNSUPPORTED_MODEL_PREFIXES
+    assert luna_model_prefix in REASONING_EFFORT_NONE_MODEL_PREFIXES
     expected = {"reasoning_effort": "none"}
-    assert openai_sampling_parameters("gpt-6-luna") == expected
+    assert openai_sampling_parameters(luna_model_prefix) == expected
     # Prefix match so a point release stays covered.
-    assert openai_sampling_parameters("gpt-6-luna-2026-09-01") == expected
+    assert openai_sampling_parameters(f"{luna_model_prefix}-2026-09-01") == expected
 
 
-def test_no_model_receives_temperature():
-    for model_name in ("gpt-6-luna", "gpt-5-nano", None, "  "):
-        assert "temperature" not in openai_sampling_parameters(model_name)
-
-
-def test_unset_model_name_falls_back_to_top_p_only():
+def test_unset_model_name_keeps_top_p():
     assert openai_sampling_parameters(None) == {"top_p": 0.1}
     assert openai_sampling_parameters("  ") == {"top_p": 0.1}

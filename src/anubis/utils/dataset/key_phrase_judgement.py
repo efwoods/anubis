@@ -21,7 +21,7 @@ Three properties make the call safe to run inside the upload calibration:
   model-confirmed phrase. A classifier outage degrades the list; it never
   empties it.
 * **It is cached per phrase.** A phrase judged once is never judged again.
-  ``init_model`` runs at a low but non-zero temperature, so without the cache
+  ``init_model`` runs at the vendor default temperature, so without the cache
   the phrase set would drift between calibrations, and every drift forces the
   caller to recompute the stylometric feature row of every document in the
   corpus. The cache is a correctness mechanism, not an optimisation.

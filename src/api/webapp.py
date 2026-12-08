@@ -6967,8 +6967,13 @@ class _LoopbackAvatarMcpBackend:
         return self._payload_or_raise(response)
 
     async def upload_media(self, urls: list, files: list) -> dict:
-        form: list[tuple[str, str]] = [("assistant_id", self._assistant_id)]
-        form.extend(("url", url) for url in urls)
+        # A mapping, never a list of pairs: httpx reads a list given as ``data``
+        # as a raw synchronous byte stream, which an AsyncClient refuses
+        # ("Attempted to send an sync request with an AsyncClient instance").
+        # A list as the mapping entry repeats the ``url`` form field.
+        form: dict[str, str | list[str]] = {"assistant_id": self._assistant_id}
+        if urls:
+            form["url"] = list(urls)
         multipart_files = [
             ("files", (inline_file.filename, inline_file.content, inline_file.mime_type))
             for inline_file in files

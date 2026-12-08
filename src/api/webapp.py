@@ -7193,19 +7193,24 @@ class _AfterlifeSetupBackend:
 def _afterlife_unauthorized_response(request: Request, invalid_token: bool) -> JSONResponse:
     from src.anubis.utils.avatar_mcp.afterlife_oauth import unauthorized_challenge
 
+    resource_path = request.url.path.rstrip("/")
+
     return JSONResponse(
         content={"detail": "Sign in to Neural Nexus to use Afterlife."},
         status_code=401,
         headers={
             "WWW-Authenticate": unauthorized_challenge(
-                _public_base_url(request), invalid_token=invalid_token
+                _public_base_url(request),
+                invalid_token=invalid_token,
+                resource_path=resource_path,
             )
         },
     )
 
 
 @app.api_route("/afterlife/mcp", methods=["GET", "POST", "DELETE"])
-async def afterlife_mcp_server(request: Request):
+@app.api_route("/afterlife/mcp/{connector_label}", methods=["GET", "POST", "DELETE"])
+async def afterlife_mcp_server(request: Request, connector_label: str = ""):
     """Streamable HTTP MCP surface named Afterlife: one address, one avatar per Grok bot.
 
     A Grok bot adds ``https://<api host>/afterlife/mcp``. A request with no
@@ -7217,6 +7222,14 @@ async def afterlife_mcp_server(request: Request):
     server is named after the avatar, carries the reference image of the
     avatar as the icon, and offers the tools of ``/mcp/avatar/{assistant_id}``.
     Another avatar needs another Grok bot.
+
+    ``/afterlife/mcp/{connector_label}`` is the same server under a second
+    address. An MCP client that keeps ONE sign-in per server address for every
+    Grok bot of an account (observed with the Grok bot on 2026-12-07) would
+    otherwise bind every Grok bot to the same avatar; a Grok bot that adds the
+    address with a label of the Grok bot's own (``/afterlife/mcp/mom``) holds a
+    separate sign-in, and therefore a separate connection and a separate avatar.
+    The label carries no meaning to the server.
 
     The address is ``/afterlife/mcp`` and not ``/mcp``: ``/mcp`` is the address
     of the Model Context Protocol endpoint built into the LangGraph API, which
@@ -7262,6 +7275,19 @@ async def afterlife_mcp_server(request: Request):
     afterlife_logo_icons = afterlife_icons(
         f"{_public_base_url(request)}{AFTERLIFE_ICON_PATH}"
     )
+    # Which headers and which client name an MCP client sends is the only way
+    # to learn whether the client identifies the Grok bot behind a request.
+    # Header NAMES only: the values hold the access token.
+    for mcp_message in body if isinstance(body, list) else [body]:
+        if isinstance(mcp_message, dict) and mcp_message.get("method") == "initialize":
+            logger.info(
+                "Afterlife initialize: connection=%s label=%r bound=%s client_info=%s header_names=%s",
+                connection["connection_id"],
+                connector_label,
+                bool(connection["assistant_id"]),
+                (mcp_message.get("params") or {}).get("clientInfo"),
+                sorted(request.headers.keys()),
+            )
     if connection["assistant_id"]:
         identity, backend = await _avatar_mcp_identity_and_backend(
             request, current_user, connection["assistant_id"]
@@ -7308,11 +7334,24 @@ async def afterlife_icon():
 
 @app.get("/.well-known/oauth-protected-resource")
 @app.get("/.well-known/oauth-protected-resource/afterlife/mcp")
-async def afterlife_protected_resource_metadata(request: Request):
+@app.get("/.well-known/oauth-protected-resource/afterlife/mcp/{connector_label}")
+async def afterlife_protected_resource_metadata(request: Request, connector_label: str = ""):
     """RFC 9728 metadata an MCP client reads to find the Afterlife sign-in."""
-    from src.anubis.utils.avatar_mcp.afterlife_oauth import protected_resource_metadata
+    from urllib.parse import quote
 
-    return JSONResponse(protected_resource_metadata(_public_base_url(request)))
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import (
+        AFTERLIFE_MCP_PATH,
+        protected_resource_metadata,
+    )
+
+    resource_path = (
+        f"{AFTERLIFE_MCP_PATH}/{quote(connector_label, safe='')}"
+        if connector_label
+        else AFTERLIFE_MCP_PATH
+    )
+    return JSONResponse(
+        protected_resource_metadata(_public_base_url(request), resource_path)
+    )
 
 
 @app.get("/.well-known/oauth-authorization-server")

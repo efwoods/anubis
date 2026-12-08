@@ -44,6 +44,7 @@ AFTERLIFE_SCOPE = "avatar"
 MAXIMUM_REDIRECT_ADDRESSES_PER_CLIENT = 10
 
 AFTERLIFE_MCP_PATH = "/afterlife/mcp"
+AFTERLIFE_ICON_PATH = "/afterlife/icon.png"
 AUTHORIZATION_PATH = "/afterlife/oauth/authorize"
 TOKEN_PATH = "/afterlife/oauth/token"
 REGISTRATION_PATH = "/afterlife/oauth/register"
@@ -181,6 +182,7 @@ def protected_resource_metadata(base_url: str) -> dict[str, Any]:
         "bearer_methods_supported": ["header"],
         "scopes_supported": [AFTERLIFE_SCOPE],
         "resource_name": "Afterlife",
+        "logo_uri": f"{base_url}{AFTERLIFE_ICON_PATH}",
     }
 
 
@@ -196,6 +198,8 @@ def authorization_server_metadata(base_url: str) -> dict[str, Any]:
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": ["none"],
         "scopes_supported": [AFTERLIFE_SCOPE],
+        "service_documentation": "https://neuralnexus.site",
+        "logo_uri": f"{base_url}{AFTERLIFE_ICON_PATH}",
     }
 
 
@@ -249,6 +253,7 @@ def render_sign_in_page(
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Connect Afterlife</title>
+<link rel="icon" type="image/png" href="{AFTERLIFE_ICON_PATH}">
 <style>
   body {{ font-family: system-ui, sans-serif; background: #0d0f14; color: #e8eaf0; margin: 0;
          min-height: 100vh; display: flex; align-items: center; justify-content: center; }}
@@ -268,6 +273,7 @@ def render_sign_in_page(
 </head>
 <body>
 <main>
+  <img src="{AFTERLIFE_ICON_PATH}" alt="Afterlife" width="64" height="64" style="border-radius:14px">
   <h1>Connect Afterlife</h1>
   <p><strong>{escaped_client_name}</strong> is asking to use Neural Nexus avatars on behalf of the Neural Nexus account. The connection can talk with avatars, create an avatar, and upload media to avatars the account created.</p>
   {error_block}

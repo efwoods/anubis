@@ -3035,6 +3035,13 @@ async def lifespan(app: FastAPI):
     from src.security.bans import ensure_banned_accounts_table
 
     await ensure_banned_accounts_table(app.state.pool, app.state.context)
+    # Afterlife (the avatar MCP server a Grok bot signs in to) keeps OAuth
+    # clients, sign-ins, connections and tokens in Postgres, so a restart of
+    # the API does not disconnect a Grok bot from the avatar of the Grok bot.
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import AfterlifeOAuthRepository
+
+    app.state.afterlife_oauth_repository = AfterlifeOAuthRepository(app.state.pool)
+    await app.state.afterlife_oauth_repository.ensure_tables()
     # Connected accounts (mailboxes, custom connectors) live in their own table,
     # keyed by user and personal avatar rather than by an identity provider's
     # namespace. Publish the repository process-wide so graph nodes and tools —
@@ -6977,6 +6984,17 @@ class _LoopbackAvatarMcpBackend:
             )
         return self._payload_or_raise(response)
 
+    async def research_status(self, job_id: str) -> dict:
+        from urllib.parse import quote
+
+        async with httpx.AsyncClient(
+            base_url=self._base_url, timeout=httpx.Timeout(30.0, connect=10.0)
+        ) as loopback_client:
+            response = await loopback_client.get(
+                f"/research_job/{quote(job_id, safe='')}", headers=self._headers
+            )
+        return self._payload_or_raise(response)
+
     async def upload_status(self, job_id: str) -> dict:
         from urllib.parse import quote
 
@@ -7050,59 +7068,24 @@ async def _avatar_mcp_identity_and_backend(
     return identity, backend
 
 
-@app.api_route("/afterlife/mcp", methods=["GET", "POST", "DELETE"])
-async def afterlife_mcp_server(request: Request):
-    """Streamable HTTP MCP surface named Afterlife: one address for every avatar.
+class _AfterlifeSetupBackend:
+    """Setup tools of an Afterlife connection that is not bound to an avatar yet."""
 
-    An app directory lists one server address, so the Afterlife server offers
-    the avatar tools with an ``assistant_id`` argument and a ``list_avatars``
-    tool. ``initialize`` and ``tools/list`` are answered with no credential, so
-    a directory can inspect the Afterlife server; a tool call needs the account
-    API key in the ``API-KEY`` header or as ``Authorization: Bearer <API key>``.
+    def __init__(self, request: Request, current_user: dict, connection_id: str) -> None:
+        self._request = request
+        self._current_user = current_user
+        self._connection_id = connection_id
+        self._headers = {"API-KEY": current_user["API_KEY"]}
 
-    The address is ``/afterlife/mcp`` and not ``/mcp``: ``/mcp`` is the address
-    of the Model Context Protocol endpoint built into the LangGraph API, which
-    ``AUTH_CATCH_ALL_PATTERNS`` deliberately refuses without a credential.
-    """
-    if not _avatar_mcp_enabled():
-        raise HTTPException(status_code=404, detail="Not found.")
-    if request.method != "POST":
-        return JSONResponse(
-            content={"detail": "The Afterlife MCP endpoint accepts POST only."},
-            status_code=405,
-            headers={"Allow": "POST"},
-        )
-    from src.anubis.utils.avatar_mcp.server import (
-        AvatarMcpBackendError,
-        afterlife_request_calls_a_tool,
-        handle_afterlife_mcp_request,
-    )
+    async def list_avatars(self) -> list[dict]:
+        from src.anubis.utils.avatar_mcp.server import AvatarMcpBackendError
 
-    try:
-        body = json.loads(await request.body() or b"null")
-    except ValueError:
-        return _avatar_mcp_parse_error_response()
-
-    current_user: dict | None = None
-    if afterlife_request_calls_a_tool(body):
-        current_user = await _resolve_avatar_mcp_caller(request)
-
-    async def resolve_avatar(assistant_id: str):
-        try:
-            return await _avatar_mcp_identity_and_backend(
-                request, current_user, assistant_id
-            )
-        except HTTPException as avatar_error:
-            raise AvatarMcpBackendError(str(avatar_error.detail)) from avatar_error
-
-    async def list_avatars() -> list[dict]:
-        caller_user_id = str(current_user["identities"][0]["user_id"])
+        caller_user_id = str(self._current_user["identities"][0]["user_id"])
         async with httpx.AsyncClient(
-            base_url=_loopback_base_url(request), timeout=httpx.Timeout(60.0, connect=10.0)
+            base_url=_loopback_base_url(self._request),
+            timeout=httpx.Timeout(60.0, connect=10.0),
         ) as loopback_client:
-            response = await loopback_client.get(
-                "/list_user_avatars", headers={"API-KEY": current_user["API_KEY"]}
-            )
+            response = await loopback_client.get("/list_user_avatars", headers=self._headers)
         if response.status_code >= 400:
             raise AvatarMcpBackendError(
                 f"Neural Nexus refused the request ({response.status_code})."
@@ -7126,17 +7109,481 @@ async def afterlife_mcp_server(request: Request):
             }
         return list(listed_avatars.values())
 
-    payload = await handle_afterlife_mcp_request(
-        body,
-        resolve_avatar=resolve_avatar,
-        list_avatars=list_avatars,
-        maximum_inline_file_bytes=int(
-            getattr(app.state.context, "avatar_mcp_maximum_inline_file_bytes", 0) or 0
-        ),
+    async def _bind(self, assistant_id: str, research_job: dict | None):
+        """Bind the Afterlife connection to the avatar, once, and describe the avatar."""
+        from src.anubis.utils.avatar_mcp.server import (
+            AfterlifeConnectedAvatar,
+            AvatarMcpBackendError,
+        )
+
+        try:
+            identity, _backend = await _avatar_mcp_identity_and_backend(
+                self._request, self._current_user, assistant_id
+            )
+        except HTTPException as avatar_error:
+            raise AvatarMcpBackendError(str(avatar_error.detail)) from avatar_error
+        was_bound = await app.state.afterlife_oauth_repository.bind_connection(
+            self._connection_id, identity.assistant_id
+        )
+        if not was_bound:
+            raise AvatarMcpBackendError(
+                "The Grok bot is already connected to an avatar, and one Grok bot"
+                " serves one avatar. Create a new Grok bot and add Afterlife to"
+                " the new Grok bot to create or connect another avatar."
+            )
+        icon_png_base64 = None
+        public_icon_url = None
+        for icon in identity.icons:
+            icon_address = str(icon.get("src") or "")
+            if icon_address.startswith("data:image/png;base64,"):
+                icon_png_base64 = icon_address.partition(",")[2]
+            elif icon_address.startswith("https://"):
+                public_icon_url = icon_address
+        return AfterlifeConnectedAvatar(
+            identity=identity,
+            research_job=research_job,
+            icon_png_base64=icon_png_base64,
+            public_icon_url=public_icon_url,
+        )
+
+    async def connect_avatar(self, assistant_id: str):
+        return await self._bind(assistant_id, None)
+
+    async def create_avatar(
+        self, name: str, description: str | None, research_hint: str | None
+    ):
+        from src.anubis.utils.avatar_mcp.server import AvatarMcpBackendError
+
+        query = {"name": name}
+        if description:
+            query["description"] = description
+        if research_hint:
+            query["research_hint"] = research_hint
+        async with httpx.AsyncClient(
+            base_url=_loopback_base_url(self._request),
+            timeout=httpx.Timeout(120.0, connect=10.0),
+        ) as loopback_client:
+            response = await loopback_client.post(
+                "/create_avatar", params=query, headers=self._headers
+            )
+        try:
+            created_avatar = response.json()
+        except ValueError:
+            created_avatar = response.text[:500]
+        if response.status_code >= 400 or not isinstance(created_avatar, dict):
+            detail = (
+                created_avatar.get("detail")
+                if isinstance(created_avatar, dict)
+                else created_avatar
+            )
+            raise AvatarMcpBackendError(
+                f"Neural Nexus refused the request ({response.status_code}): {detail}"
+            )
+        return await self._bind(
+            str(created_avatar.get("assistant_id") or ""),
+            created_avatar.get("research_job"),
+        )
+
+
+def _afterlife_unauthorized_response(request: Request, invalid_token: bool) -> JSONResponse:
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import unauthorized_challenge
+
+    return JSONResponse(
+        content={"detail": "Sign in to Neural Nexus to use Afterlife."},
+        status_code=401,
+        headers={
+            "WWW-Authenticate": unauthorized_challenge(
+                _public_base_url(request), invalid_token=invalid_token
+            )
+        },
     )
+
+
+@app.api_route("/afterlife/mcp", methods=["GET", "POST", "DELETE"])
+async def afterlife_mcp_server(request: Request):
+    """Streamable HTTP MCP surface named Afterlife: one address, one avatar per Grok bot.
+
+    A Grok bot adds ``https://<api host>/afterlife/mcp``. A request with no
+    access token is answered 401 with the address of the protected-resource
+    metadata, which starts the sign-in (``/afterlife/oauth/*``). One completed
+    sign-in is one Afterlife connection. A new connection offers
+    ``create_avatar`` and ``connect_avatar``; either tool binds the connection
+    to one avatar for good, and from then on the connection is the avatar: the
+    server is named after the avatar, carries the reference image of the
+    avatar as the icon, and offers the tools of ``/mcp/avatar/{assistant_id}``.
+    Another avatar needs another Grok bot.
+
+    The address is ``/afterlife/mcp`` and not ``/mcp``: ``/mcp`` is the address
+    of the Model Context Protocol endpoint built into the LangGraph API, which
+    ``AUTH_CATCH_ALL_PATTERNS`` deliberately refuses without a credential.
+    """
+    if not _avatar_mcp_enabled():
+        raise HTTPException(status_code=404, detail="Not found.")
+    if request.method != "POST":
+        return JSONResponse(
+            content={"detail": "The Afterlife MCP endpoint accepts POST only."},
+            status_code=405,
+            headers={"Allow": "POST"},
+        )
+    from src.anubis.utils.avatar_mcp.server import (
+        handle_afterlife_setup_request,
+        handle_avatar_mcp_request,
+    )
+    from src.security.auth import get_user_for_connected_application
+
+    bearer_credentials = bearer_credentials_from_request(request)
+    if bearer_credentials is None:
+        return _afterlife_unauthorized_response(request, invalid_token=False)
+    connection = await app.state.afterlife_oauth_repository.connection_for_access_token(
+        bearer_credentials.credentials.strip()
+    )
+    if connection is None:
+        return _afterlife_unauthorized_response(request, invalid_token=True)
+    current_user = await get_user_for_connected_application(
+        connection["account_user_id"], request
+    )
+    if not current_user:
+        return _afterlife_unauthorized_response(request, invalid_token=True)
+
+    try:
+        body = json.loads(await request.body() or b"null")
+    except ValueError:
+        return _avatar_mcp_parse_error_response()
+
+    if connection["assistant_id"]:
+        identity, backend = await _avatar_mcp_identity_and_backend(
+            request, current_user, connection["assistant_id"]
+        )
+        payload = await handle_avatar_mcp_request(
+            body,
+            identity=identity,
+            backend=backend,
+            maximum_inline_file_bytes=int(
+                getattr(app.state.context, "avatar_mcp_maximum_inline_file_bytes", 0)
+                or 0
+            ),
+        )
+    else:
+        payload = await handle_afterlife_setup_request(
+            body,
+            backend=_AfterlifeSetupBackend(
+                request, current_user, connection["connection_id"]
+            ),
+        )
     if payload is None:
         return Response(status_code=202)
     return JSONResponse(content=payload, status_code=200)
+
+
+@app.get("/.well-known/oauth-protected-resource")
+@app.get("/.well-known/oauth-protected-resource/afterlife/mcp")
+async def afterlife_protected_resource_metadata(request: Request):
+    """RFC 9728 metadata an MCP client reads to find the Afterlife sign-in."""
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import protected_resource_metadata
+
+    return JSONResponse(protected_resource_metadata(_public_base_url(request)))
+
+
+@app.get("/.well-known/oauth-authorization-server")
+@app.get("/.well-known/oauth-authorization-server/afterlife/mcp")
+async def afterlife_authorization_server_metadata(request: Request):
+    """RFC 8414 metadata of the Afterlife authorization server."""
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import authorization_server_metadata
+
+    return JSONResponse(authorization_server_metadata(_public_base_url(request)))
+
+
+@app.post("/afterlife/oauth/register")
+async def afterlife_register_client(request: Request):
+    """RFC 7591 dynamic client registration: a Grok bot registers the redirect addresses."""
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import validated_client_registration
+
+    try:
+        registration = validated_client_registration(json.loads(await request.body() or b"null"))
+    except ValueError as registration_error:
+        return JSONResponse(
+            {
+                "error": "invalid_client_metadata",
+                "error_description": str(registration_error),
+            },
+            status_code=400,
+        )
+    client_id = await app.state.afterlife_oauth_repository.create_client(
+        registration["client_name"], registration["redirect_addresses"]
+    )
+    return JSONResponse(
+        {
+            "client_id": client_id,
+            "client_name": registration["client_name"],
+            "redirect_uris": registration["redirect_addresses"],
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        },
+        status_code=201,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+_AFTERLIFE_SIGN_IN_PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    # No form-action directive: browsers apply form-action to the redirect that
+    # answers the form, and the redirect goes to the address of the MCP client.
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+}
+
+
+def _afterlife_sign_in_page(page: str, status_code: int = 200) -> HTMLResponse:
+    return HTMLResponse(page, status_code=status_code, headers=_AFTERLIFE_SIGN_IN_PAGE_HEADERS)
+
+
+def _afterlife_plain_page(message: str, status_code: int) -> HTMLResponse:
+    import html as html_module
+
+    return _afterlife_sign_in_page(
+        "<!DOCTYPE html><html lang=\"en\"><meta charset=\"utf-8\"><title>Afterlife</title>"
+        "<body style=\"font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem\">"
+        f"<h1>Afterlife</h1><p>{html_module.escape(message)}</p></body></html>",
+        status_code,
+    )
+
+
+@app.get("/afterlife/oauth/authorize")
+async def afterlife_authorize_page(
+    request: Request,
+    response_type: str = "",
+    client_id: str = "",
+    redirect_uri: str = "",
+    state: Optional[str] = None,
+    code_challenge: str = "",
+    code_challenge_method: str = "",
+):
+    """The Afterlife sign-in page a Grok bot opens in the browser of the person."""
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import (
+        BROWSER_SESSION_COOKIE_NAME,
+        redirect_address_with_parameters,
+        render_sign_in_page,
+    )
+
+    if not _avatar_mcp_enabled():
+        raise HTTPException(status_code=404, detail="Not found.")
+    repository = app.state.afterlife_oauth_repository
+    client = await repository.read_client(client_id)
+    # An unknown client or an unregistered redirect address is never redirected
+    # to: the redirect address itself is what cannot be trusted.
+    if client is None or redirect_uri not in client["redirect_addresses"]:
+        return _afterlife_plain_page(
+            "The application asking to connect is not registered with Afterlife."
+            " Return to the Grok bot and add Afterlife again.",
+            400,
+        )
+    if response_type != "code" or not code_challenge or code_challenge_method != "S256":
+        return RedirectResponse(
+            redirect_address_with_parameters(
+                redirect_uri,
+                {
+                    "error": "invalid_request",
+                    "error_description": "response_type=code and a PKCE S256 code_challenge are required.",
+                    "state": state,
+                },
+            ),
+            status_code=302,
+        )
+    authorization_request_identifier = await repository.create_authorization_request(
+        client_id=client_id,
+        redirect_address=redirect_uri,
+        client_state=state,
+        code_challenge=code_challenge,
+    )
+    browser_session = await repository.read_browser_session(
+        request.cookies.get(BROWSER_SESSION_COOKIE_NAME) or ""
+    )
+    return _afterlife_sign_in_page(
+        render_sign_in_page(
+            authorization_request_identifier=authorization_request_identifier,
+            client_name=client["client_name"],
+            signed_in_email=browser_session["email"] if browser_session else None,
+        )
+    )
+
+
+@app.post("/afterlife/oauth/authorize")
+async def afterlife_authorize_submit(request: Request):
+    """Sign the person in (or continue the browser session) and return to the Grok bot."""
+    from jose import jwt as jose_jwt
+
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import (
+        AUTHORIZATION_PATH,
+        BROWSER_SESSION_COOKIE_NAME,
+        BROWSER_SESSION_LIFETIME_SECONDS,
+        redirect_address_with_parameters,
+        render_sign_in_page,
+    )
+    from src.security.auth import get_user, login_user, refuse_if_banned
+
+    if not _avatar_mcp_enabled():
+        raise HTTPException(status_code=404, detail="Not found.")
+    repository = app.state.afterlife_oauth_repository
+    form = await request.form()
+    authorization_request_identifier = str(form.get("authorization_request") or "")
+    decision = str(form.get("decision") or "sign_in")
+    expired_page = _afterlife_plain_page(
+        "The sign-in expired. Return to the Grok bot and connect Afterlife again.", 400
+    )
+    authorization_request = await repository.read_authorization_request(
+        authorization_request_identifier
+    )
+    if authorization_request is None:
+        return expired_page
+    client = await repository.read_client(authorization_request["client_id"])
+    client_name = client["client_name"] if client else "MCP client"
+    browser_session_token = request.cookies.get(BROWSER_SESSION_COOKIE_NAME) or ""
+
+    def sign_in_page(error_message: str | None = None) -> HTMLResponse:
+        return _afterlife_sign_in_page(
+            render_sign_in_page(
+                authorization_request_identifier=authorization_request_identifier,
+                client_name=client_name,
+                error_message=error_message,
+            )
+        )
+
+    new_browser_session_token = None
+    if decision == "switch_account":
+        await repository.delete_browser_session(browser_session_token)
+        page = sign_in_page()
+        page.delete_cookie(BROWSER_SESSION_COOKIE_NAME, path=AUTHORIZATION_PATH)
+        return page
+    if decision == "continue":
+        browser_session = await repository.read_browser_session(browser_session_token)
+        if browser_session is None:
+            return sign_in_page("The earlier sign-in ended. Sign in again.")
+        account_user_id = browser_session["account_user_id"]
+    else:
+        email = str(form.get("email") or "").strip()
+        password = str(form.get("password") or "")
+        if not email or not password:
+            return sign_in_page("Enter the email and the password.")
+        try:
+            login_response = await login_user(email, password, request=request)
+        except HTTPException:
+            return sign_in_page("Sign-in is temporarily unavailable. Try again shortly.")
+        if login_response.status_code != 200:
+            return sign_in_page("The email or the password is not correct.")
+        account_user_id = jose_jwt.get_unverified_claims(
+            login_response.json()["id_token"]
+        )["sub"]
+        account = await get_user(account_user_id, request=request)
+        if account.get("email_verified") is not True:
+            return sign_in_page(
+                "Verify the email of the Neural Nexus account first, then sign in again."
+            )
+        try:
+            await refuse_if_banned(
+                request,
+                user_id=((account.get("identities") or [{}])[0] or {}).get("user_id"),
+                email=account.get("email"),
+            )
+        except HTTPException as ban_error:
+            return sign_in_page(str(ban_error.detail))
+        new_browser_session_token = await repository.create_browser_session(
+            account_user_id, str(account.get("email") or email)
+        )
+
+    if not await repository.consume_authorization_request(authorization_request_identifier):
+        return expired_page
+    authorization_code = await repository.create_authorization_code(
+        client_id=authorization_request["client_id"],
+        redirect_address=authorization_request["redirect_address"],
+        code_challenge=authorization_request["code_challenge"],
+        account_user_id=account_user_id,
+    )
+    redirect = RedirectResponse(
+        redirect_address_with_parameters(
+            authorization_request["redirect_address"],
+            {"code": authorization_code, "state": authorization_request["client_state"]},
+        ),
+        status_code=303,
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+    if new_browser_session_token:
+        redirect.set_cookie(
+            BROWSER_SESSION_COOKIE_NAME,
+            new_browser_session_token,
+            max_age=BROWSER_SESSION_LIFETIME_SECONDS,
+            path=AUTHORIZATION_PATH,
+            httponly=True,
+            secure=_public_base_url(request).startswith("https://"),
+            samesite="lax",
+        )
+    return redirect
+
+
+@app.post("/afterlife/oauth/token")
+async def afterlife_token(request: Request):
+    """Exchange an authorization code, or a refresh token, for Afterlife tokens.
+
+    A redeemed authorization code creates one Afterlife connection, which is
+    what one Grok bot holds; a refresh keeps the same connection, so the Grok
+    bot stays bound to the same avatar.
+    """
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import pkce_challenge_matches
+
+    repository = app.state.afterlife_oauth_repository
+    if "json" in (request.headers.get("content-type") or ""):
+        try:
+            token_request = json.loads(await request.body() or b"{}")
+        except ValueError:
+            token_request = {}
+    else:
+        token_request = dict(await request.form())
+    if not isinstance(token_request, dict):
+        token_request = {}
+
+    def token_error(error: str, description: str) -> JSONResponse:
+        return JSONResponse(
+            {"error": error, "error_description": description},
+            status_code=400,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    grant_type = str(token_request.get("grant_type") or "")
+    client_id = str(token_request.get("client_id") or "")
+    if grant_type == "authorization_code":
+        grant = await repository.redeem_authorization_code(
+            str(token_request.get("code") or "")
+        )
+        if (
+            grant is None
+            or grant["client_id"] != client_id
+            or grant["redirect_address"] != str(token_request.get("redirect_uri") or "")
+            or not pkce_challenge_matches(
+                str(token_request.get("code_verifier") or ""), grant["code_challenge"]
+            )
+        ):
+            return token_error(
+                "invalid_grant", "The authorization code is not valid for the client."
+            )
+        connection_id = await repository.create_connection(
+            grant["account_user_id"], client_id
+        )
+    elif grant_type == "refresh_token":
+        connection_id = await repository.spend_refresh_token(
+            str(token_request.get("refresh_token") or ""), client_id
+        )
+        if connection_id is None:
+            return token_error("invalid_grant", "The refresh token is not valid.")
+    else:
+        return token_error(
+            "unsupported_grant_type",
+            "Only authorization_code and refresh_token are supported.",
+        )
+    return JSONResponse(
+        await repository.issue_tokens(connection_id),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.api_route("/mcp/avatar/{assistant_id}", methods=["GET", "POST", "DELETE"])

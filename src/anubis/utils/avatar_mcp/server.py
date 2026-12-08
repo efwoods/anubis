@@ -24,7 +24,6 @@ import io
 import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -41,6 +40,7 @@ TOOL_MESSAGE_AVATAR = "message_avatar"
 TOOL_UPLOAD_MEDIA = "upload_media"
 TOOL_GET_UPLOAD_STATUS = "get_upload_status"
 TOOL_GET_AVATAR_PROFILE = "get_avatar_profile"
+TOOL_GET_RESEARCH_STATUS = "get_research_status"
 
 JSON_RPC_PARSE_ERROR = -32700
 JSON_RPC_INVALID_REQUEST = -32600
@@ -64,6 +64,8 @@ class AvatarMcpBackend(Protocol):
     ) -> dict[str, Any]: ...
 
     async def upload_status(self, job_id: str) -> dict[str, Any]: ...
+
+    async def research_status(self, job_id: str) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -301,6 +303,20 @@ def avatar_tool_descriptors(identity: AvatarMcpIdentity) -> list[dict[str, Any]]
                     "annotations": {"readOnlyHint": False, "openWorldHint": True},
                 },
                 {
+                    "name": TOOL_GET_RESEARCH_STATUS,
+                    "title": "Research status",
+                    "description": (
+                        f"Return the progress of the automatic research Neural"
+                        f" Nexus started when {avatar_name} was created."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"job_id": {"type": "string"}},
+                        "required": ["job_id"],
+                    },
+                    "annotations": {"readOnlyHint": True, "openWorldHint": False},
+                },
+                {
                     "name": TOOL_GET_UPLOAD_STATUS,
                     "title": "Upload status",
                     "description": (
@@ -445,6 +461,15 @@ async def _call_tool(
     offered_tool_names = {
         descriptor["name"] for descriptor in avatar_tool_descriptors(identity)
     }
+    if tool_name in ("list_avatars", "connect_avatar", "create_avatar"):
+        # An Afterlife client may still hold the setup tool list after the
+        # Afterlife connection was bound to the avatar.
+        return _tool_failure(
+            request_id,
+            f"The Grok bot is already connected to {identity.name}, and one Grok"
+            " bot serves one avatar. Create a new Grok bot and add Afterlife to"
+            " the new Grok bot to create or connect another avatar.",
+        )
     if tool_name not in offered_tool_names:
         return _error(request_id, JSON_RPC_INVALID_PARAMS, f"Unknown tool: {tool_name}")
 
@@ -478,7 +503,32 @@ async def _call_tool(
                 "has_reference_image": bool(identity.icons),
                 "caller_may_upload": identity.caller_may_upload,
             }
-            return _tool_success(request_id, json.dumps(profile), profile)
+            profile_content: list[dict[str, Any]] = [
+                {"type": "text", "text": json.dumps(profile)}
+            ]
+            for icon in identity.icons:
+                icon_address = str(icon.get("src") or "")
+                if icon_address.startswith("data:image/png;base64,"):
+                    # The reference image itself, so the calling assistant can
+                    # show the portrait or set the portrait as a picture.
+                    profile_content.append(
+                        {
+                            "type": "image",
+                            "data": icon_address.partition(",")[2],
+                            "mimeType": "image/png",
+                        }
+                    )
+                elif icon_address.startswith("https://"):
+                    profile["reference_image_url"] = icon_address
+                    profile_content[0]["text"] = json.dumps(profile)
+            return _result(
+                request_id,
+                {
+                    "content": profile_content,
+                    "structuredContent": profile,
+                    "isError": False,
+                },
+            )
         if tool_name == TOOL_UPLOAD_MEDIA:
             raw_urls = arguments.get("urls") or []
             if isinstance(raw_urls, str):
@@ -494,6 +544,12 @@ async def _call_tool(
                 return _tool_failure(request_id, "Give at least one entry in urls or files.")
             upload = await backend.upload_media(urls, inline_files)
             return _tool_success(request_id, json.dumps(upload), upload)
+        if tool_name == TOOL_GET_RESEARCH_STATUS:
+            job_id = str(arguments.get("job_id") or "").strip()
+            if not job_id:
+                return _tool_failure(request_id, "job_id is required.")
+            research = await backend.research_status(job_id)
+            return _tool_success(request_id, json.dumps(research), research)
         if tool_name == TOOL_GET_UPLOAD_STATUS:
             job_id = str(arguments.get("job_id") or "").strip()
             if not job_id:
@@ -543,141 +599,229 @@ def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     }
 
 
+
 # ---------------------------------------------------------------------------
-# Afterlife: one server address for every avatar (the app directory listing)
+# Afterlife: one server address, one avatar per connection
 # ---------------------------------------------------------------------------
 #
 # An app directory lists ONE server address, while ``/mcp/avatar/{assistant_id}``
-# is one address per avatar. The Afterlife server therefore offers the same
-# four avatar tools with an ``assistant_id`` argument, plus ``list_avatars`` so
-# the calling model can find the ``assistant_id`` of an avatar by name.
+# is one address per avatar. A person adds Afterlife to a Grok bot and signs in
+# once (OAuth); the sign-in creates one Afterlife connection, and one Afterlife
+# connection serves exactly one avatar. A new connection is in SETUP: the
+# connection offers ``create_avatar`` and ``connect_avatar``. Either tool binds
+# the connection to one avatar for good, after which the connection is served
+# by ``handle_avatar_mcp_request`` exactly like ``/mcp/avatar/{assistant_id}``:
+# the server is named after the avatar and carries the reference image of the
+# avatar as the icon. Another avatar needs another Grok bot.
 
 AFTERLIFE_SERVER_NAME = "afterlife"
 AFTERLIFE_SERVER_TITLE = "Afterlife"
 TOOL_LIST_AVATARS = "list_avatars"
+TOOL_CONNECT_AVATAR = "connect_avatar"
+TOOL_CREATE_AVATAR = "create_avatar"
+AFTERLIFE_SETUP_TOOL_NAMES = (TOOL_LIST_AVATARS, TOOL_CONNECT_AVATAR, TOOL_CREATE_AVATAR)
 
-AfterlifeAvatarResolver = Callable[
-    [str], Awaitable[tuple[AvatarMcpIdentity, AvatarMcpBackend]]
-]
-AfterlifeAvatarLister = Callable[[], Awaitable[list[dict[str, Any]]]]
+AFTERLIFE_SETUP_REQUIRED_MESSAGE = (
+    "No avatar is connected to the Grok bot yet. Call create_avatar to create a"
+    " new avatar, or call list_avatars and then connect_avatar to connect an"
+    " existing avatar."
+)
 
 
-def afterlife_initialize_result(
-    requested_version: Any = None,
-    icons: list[dict[str, Any]] | None = None,
-    website_url: str | None = None,
-) -> dict[str, Any]:
-    """JSON-RPC ``initialize`` result of the Afterlife server."""
-    server_info: dict[str, Any] = {
-        "name": AFTERLIFE_SERVER_NAME,
-        "title": AFTERLIFE_SERVER_TITLE,
-        "version": AVATAR_MCP_SERVER_VERSION,
-    }
-    if icons:
-        server_info["icons"] = icons
-    if website_url:
-        server_info["websiteUrl"] = website_url
+@dataclass
+class AfterlifeConnectedAvatar:
+    """The avatar an Afterlife connection was just bound to."""
+
+    identity: AvatarMcpIdentity
+    research_job: dict[str, Any] | None = None
+    icon_png_base64: str | None = None
+    public_icon_url: str | None = None
+
+
+class AfterlifeSetupBackend(Protocol):
+    """What an Afterlife connection in setup can do. Implemented in ``src/api/webapp.py``."""
+
+    async def list_avatars(self) -> list[dict[str, Any]]: ...
+
+    async def connect_avatar(self, assistant_id: str) -> AfterlifeConnectedAvatar: ...
+
+    async def create_avatar(
+        self, name: str, description: str | None, research_hint: str | None
+    ) -> AfterlifeConnectedAvatar: ...
+
+
+def afterlife_initialize_result(requested_version: Any = None) -> dict[str, Any]:
+    """JSON-RPC ``initialize`` result of an Afterlife connection in setup."""
     return {
         "protocolVersion": negotiated_protocol_version(requested_version),
         "capabilities": {"tools": {"listChanged": False}},
-        "serverInfo": server_info,
+        "serverInfo": {
+            "name": AFTERLIFE_SERVER_NAME,
+            "title": AFTERLIFE_SERVER_TITLE,
+            "version": AVATAR_MCP_SERVER_VERSION,
+        },
         "instructions": (
-            "Afterlife serves Neural Nexus avatars: reconstructions of people"
-            " built from the media of each person. Call"
-            f" {TOOL_LIST_AVATARS} to find the assistant_id of an avatar, then"
-            f" call {TOOL_MESSAGE_AVATAR} with the assistant_id to talk with"
-            " the avatar and relay the reply of the avatar word for word. Pass"
-            " the returned thread_id on the next call to continue the same"
-            f" conversation. The creator of an avatar calls {TOOL_UPLOAD_MEDIA}"
-            " to teach the avatar from files or web addresses, then"
-            f" {TOOL_GET_UPLOAD_STATUS} to follow the upload. Every tool call"
-            " needs the Neural Nexus account API key in the API-KEY header."
+            "Afterlife connects one Grok bot to one Neural Nexus avatar: a"
+            " reconstruction of a person built from the media of the person."
+            " No avatar is connected yet. Ask the person whether to create a"
+            f" new avatar ({TOOL_CREATE_AVATAR}; Neural Nexus researches the"
+            " named person automatically) or to connect an existing avatar"
+            f" ({TOOL_LIST_AVATARS}, then {TOOL_CONNECT_AVATAR}). The choice"
+            " is permanent for the Grok bot: another avatar needs another Grok"
+            f" bot. After the avatar is connected, call {TOOL_MESSAGE_AVATAR}"
+            " to talk with the avatar and relay the reply of the avatar word"
+            " for word."
         ),
     }
 
 
-def afterlife_tool_descriptors() -> list[dict[str, Any]]:
-    """MCP tool descriptors of the Afterlife server.
+def afterlife_setup_tool_descriptors() -> list[dict[str, Any]]:
+    """MCP tool descriptors of an Afterlife connection in setup.
 
-    The descriptors are the per-avatar descriptors with a required
-    ``assistant_id`` argument added. The upload tools are always listed,
-    because the Afterlife server does not know which avatar a call will name;
-    a call to an upload tool by a caller who is not the creator of the named
-    avatar is answered with a tool error.
+    The avatar tools are listed beside the setup tools, because an MCP client
+    may keep the first tool list for the whole conversation: the avatar tools
+    must already be known to the client when the connection is bound. An
+    avatar tool called before an avatar is connected is answered with a tool
+    error naming the setup tools.
     """
     any_avatar_identity = AvatarMcpIdentity(
         assistant_id="",
-        name="the avatar",
+        name="the connected avatar",
         description="",
         is_public=False,
         is_personal_avatar=False,
         caller_may_upload=True,
     )
-    descriptors: list[dict[str, Any]] = [
+    setup_descriptors: list[dict[str, Any]] = [
+        {
+            "name": TOOL_CREATE_AVATAR,
+            "title": "Create an avatar",
+            "description": (
+                "Create a new Neural Nexus avatar of a named person and connect"
+                " the Grok bot to the new avatar. Neural Nexus researches the"
+                " named person automatically (public facts, writing, a portrait"
+                " and a voice sample when available). The connection is"
+                " permanent for the Grok bot: another avatar needs another Grok"
+                " bot. Confirm the name with the person before calling."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Full name of the person the avatar reconstructs.",
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "One or two sentences saying who the person is.",
+                    },
+                    "research_hint": {
+                        "type": "string",
+                        "description": (
+                            "Anything that tells the named person apart from"
+                            " other people with the same name: profession,"
+                            " employer, city, a website address."
+                        ),
+                    },
+                },
+                "required": ["name"],
+            },
+            "annotations": {"readOnlyHint": False, "openWorldHint": True},
+        },
         {
             "name": TOOL_LIST_AVATARS,
             "title": "List avatars",
             "description": (
-                "List the avatars the caller can talk with: every avatar the"
-                " caller created and every public avatar. Each entry carries"
-                " the assistant_id the other tools take, the name, the"
-                " description, and whether the caller created the avatar."
+                "List the avatars the Grok bot can be connected to: every"
+                " avatar the signed-in person created and every public avatar."
+                f" Each entry carries the assistant_id {TOOL_CONNECT_AVATAR} takes."
             ),
             "inputSchema": {"type": "object", "properties": {}},
             "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
+        {
+            "name": TOOL_CONNECT_AVATAR,
+            "title": "Connect an avatar",
+            "description": (
+                "Connect the Grok bot to one existing avatar. The connection is"
+                " permanent for the Grok bot: another avatar needs another Grok"
+                " bot. Confirm the avatar with the person before calling."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "assistant_id": {
+                        "type": "string",
+                        "description": f"The assistant_id of the avatar, as returned by {TOOL_LIST_AVATARS}.",
+                    }
+                },
+                "required": ["assistant_id"],
+            },
+            "annotations": {"readOnlyHint": False, "openWorldHint": False},
+        },
+    ]
+    return setup_descriptors + avatar_tool_descriptors(any_avatar_identity)
+
+
+def _connected_avatar_result(
+    request_id: Any, connected_avatar: AfterlifeConnectedAvatar, created: bool
+) -> dict[str, Any]:
+    identity = connected_avatar.identity
+    summary: dict[str, Any] = {
+        "connected": True,
+        "created": created,
+        "assistant_id": identity.assistant_id,
+        "avatar_name": identity.name,
+        "has_reference_image": bool(connected_avatar.icon_png_base64),
+        "caller_may_upload": identity.caller_may_upload,
+    }
+    if connected_avatar.public_icon_url:
+        summary["reference_image_url"] = connected_avatar.public_icon_url
+    if connected_avatar.research_job:
+        summary["research_job"] = connected_avatar.research_job
+    research_sentence = (
+        f" Neural Nexus is researching {identity.name} now; call"
+        f" {TOOL_GET_RESEARCH_STATUS} with the job_id to follow the research."
+        if connected_avatar.research_job
+        else ""
+    )
+    image_sentence = (
+        f" The attached image is the reference image of {identity.name}; set the"
+        " attached image as the picture of the Grok bot."
+        if connected_avatar.icon_png_base64
+        else ""
+    )
+    content: list[dict[str, Any]] = [
+        {
+            "type": "text",
+            "text": (
+                f"The Grok bot is now connected to {identity.name} for good."
+                f" Call {TOOL_MESSAGE_AVATAR} to talk with {identity.name}."
+                f"{research_sentence}{image_sentence} {json.dumps(summary)}"
+            ),
         }
     ]
-    for avatar_descriptor in avatar_tool_descriptors(any_avatar_identity):
-        input_schema = avatar_descriptor["inputSchema"]
-        descriptors.append(
+    if connected_avatar.icon_png_base64:
+        content.append(
             {
-                **avatar_descriptor,
-                "inputSchema": {
-                    **input_schema,
-                    "properties": {
-                        "assistant_id": {
-                            "type": "string",
-                            "description": (
-                                "The assistant_id of the avatar, as returned by"
-                                f" {TOOL_LIST_AVATARS}."
-                            ),
-                        },
-                        **input_schema.get("properties", {}),
-                    },
-                    "required": ["assistant_id", *input_schema.get("required", [])],
-                },
+                "type": "image",
+                "data": connected_avatar.icon_png_base64,
+                "mimeType": "image/png",
             }
         )
-    return descriptors
-
-
-def afterlife_request_calls_a_tool(body: Any) -> bool:
-    """Whether the JSON-RPC body holds a ``tools/call`` request.
-
-    ``initialize`` and ``tools/list`` describe the Afterlife server and are
-    answered with no credential; only a tool call needs the account API key.
-    """
-    messages = body if isinstance(body, list) else [body]
-    return any(
-        isinstance(message, dict) and message.get("method") == "tools/call"
-        for message in messages
+    return _result(
+        request_id,
+        {"content": content, "structuredContent": summary, "isError": False},
     )
 
 
-async def handle_afterlife_mcp_request(
-    body: Any,
-    *,
-    resolve_avatar: AfterlifeAvatarResolver,
-    list_avatars: AfterlifeAvatarLister,
-    maximum_inline_file_bytes: int = 0,
-    icons: list[dict[str, Any]] | None = None,
-    website_url: str | None = None,
+async def handle_afterlife_setup_request(
+    body: Any, *, backend: AfterlifeSetupBackend
 ) -> dict[str, Any] | list[dict[str, Any]] | None:
-    """Dispatch one JSON-RPC MCP message, or a batch, addressed to the Afterlife server.
+    """Dispatch JSON-RPC MCP messages for an Afterlife connection with no avatar yet.
 
-    ``resolve_avatar`` turns an ``assistant_id`` into the identity and the
-    backend of the avatar, and raises ``AvatarMcpBackendError`` when the caller
-    cannot reach the avatar. Returns ``None`` for a notification.
+    Returns ``None`` for a notification. A connection that is already bound to
+    an avatar is dispatched by ``handle_avatar_mcp_request`` instead.
     """
 
     async def handle_one(message: Any) -> dict[str, Any] | None:
@@ -692,15 +836,12 @@ async def handle_afterlife_mcp_request(
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
         if method == "initialize":
             return _result(
-                request_id,
-                afterlife_initialize_result(
-                    params.get("protocolVersion"), icons, website_url
-                ),
+                request_id, afterlife_initialize_result(params.get("protocolVersion"))
             )
         if method == "ping":
             return _result(request_id, {})
         if method == "tools/list":
-            return _result(request_id, {"tools": afterlife_tool_descriptors()})
+            return _result(request_id, {"tools": afterlife_setup_tool_descriptors()})
         if method != "tools/call":
             return _error(
                 request_id, JSON_RPC_METHOD_NOT_FOUND, f"Unknown method: {method}"
@@ -711,43 +852,43 @@ async def handle_afterlife_mcp_request(
             params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         )
         offered_tool_names = {
-            descriptor["name"] for descriptor in afterlife_tool_descriptors()
+            descriptor["name"] for descriptor in afterlife_setup_tool_descriptors()
         }
         if tool_name not in offered_tool_names:
             return _error(
                 request_id, JSON_RPC_INVALID_PARAMS, f"Unknown tool: {tool_name}"
             )
+        if tool_name not in AFTERLIFE_SETUP_TOOL_NAMES:
+            return _tool_failure(request_id, AFTERLIFE_SETUP_REQUIRED_MESSAGE)
         try:
             if tool_name == TOOL_LIST_AVATARS:
-                avatars = await list_avatars()
-                listing = {"avatars": avatars}
+                listing = {"avatars": await backend.list_avatars()}
                 return _tool_success(request_id, json.dumps(listing), listing)
-            assistant_id = str(arguments.get("assistant_id") or "").strip()
-            if not assistant_id:
-                return _tool_failure(
-                    request_id,
-                    f"assistant_id is required. Call {TOOL_LIST_AVATARS} to find"
-                    " the assistant_id of an avatar.",
+            if tool_name == TOOL_CONNECT_AVATAR:
+                assistant_id = str(arguments.get("assistant_id") or "").strip()
+                if not assistant_id:
+                    return _tool_failure(
+                        request_id,
+                        f"assistant_id is required. Call {TOOL_LIST_AVATARS} to"
+                        " find the assistant_id of an avatar.",
+                    )
+                return _connected_avatar_result(
+                    request_id, await backend.connect_avatar(assistant_id), created=False
                 )
-            identity, backend = await resolve_avatar(assistant_id)
+            avatar_name = str(arguments.get("name") or "").strip()
+            if not avatar_name:
+                return _tool_failure(request_id, "name is required.")
+            return _connected_avatar_result(
+                request_id,
+                await backend.create_avatar(
+                    avatar_name,
+                    _optional_text(arguments.get("description")),
+                    _optional_text(arguments.get("research_hint")),
+                ),
+                created=True,
+            )
         except AvatarMcpBackendError as backend_error:
             return _tool_failure(request_id, str(backend_error))
-        if (
-            tool_name in (TOOL_UPLOAD_MEDIA, TOOL_GET_UPLOAD_STATUS)
-            and not identity.caller_may_upload
-        ):
-            return _tool_failure(
-                request_id,
-                f"Only the creator of {identity.name} may upload media to"
-                f" {identity.name}.",
-            )
-        return await _call_tool(
-            request_id,
-            params,
-            identity=identity,
-            backend=backend,
-            maximum_inline_file_bytes=maximum_inline_file_bytes,
-        )
 
     if isinstance(body, list):
         if not body:

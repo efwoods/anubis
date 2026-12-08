@@ -1465,6 +1465,84 @@ async def get_user_with_refresh_token(
     return user
 
 
+_connected_application_session_cache: TTLCache = TTLCache(maxsize=1000, ttl=300)
+
+
+async def get_user_for_connected_application(
+    account_user_id: str, request: Request
+) -> dict | None:
+    """Resolve the Auth0 account behind an Afterlife connection (``sub`` of the account).
+
+    An Afterlife connection was created by a completed sign-in on the Afterlife
+    sign-in page, and the connection stores only the Auth0 user identifier of
+    the account. Like a refresh-token session, the connection holds no API key,
+    so the resolved account is given an ephemeral API key
+    (``_seed_ephemeral_api_key_for_session``) for the LangGraph software
+    development kit and for the loopback calls of the MCP tools.
+
+    The gates match ``get_user_with_refresh_token``: an unverified account is
+    refused with 401, a banned account with 403, and only a verified account is
+    cached. Returns ``None`` when Auth0 no longer holds the account.
+    """
+    async with _cache_lock:
+        cached_session = _connected_application_session_cache.get(account_user_id)
+    if cached_session is not None:
+        await _seed_ephemeral_api_key_for_session(
+            cached_session["user"], cached_session["ephemeral_api_key"]
+        )
+        return cached_session["user"]
+
+    user = await get_user(account_user_id, request=request)
+    if not user or not user.get("identities"):
+        return None
+    await refuse_if_banned(
+        request,
+        user_id=((user.get("identities") or [{}])[0] or {}).get("user_id"),
+        email=user.get("email"),
+    )
+    if user.get("email_verified") is not True:
+        raise HTTPException(
+            detail="Email is not yet verified. Please verify email to continue.",
+            status_code=401,
+        )
+    try:
+        await ensure_initial_subscription_after_verification(request, user)
+    except Exception as enrollment_error:  # noqa: BLE001 - non-fatal
+        logger.error(
+            "Initial subscription enrollment failed for %s: %s",
+            user.get("user_id"),
+            enrollment_error,
+        )
+
+    ephemeral_api_key = generate_api_key()
+    async with _cache_lock:
+        _connected_application_session_cache[account_user_id] = {
+            "user": user,
+            "ephemeral_api_key": ephemeral_api_key,
+        }
+    await _seed_ephemeral_api_key_for_session(user, ephemeral_api_key)
+
+    # Provisioning runs after both cache writes, for the re-entrancy reason
+    # spelled out in get_user_with_api_key.
+    try:
+        from src.anubis.utils.personal_avatar import ensure_personal_avatar_for_user
+
+        await ensure_personal_avatar_for_user(request, user, ephemeral_api_key)
+    except Exception as provisioning_error:  # noqa: BLE001 - non-fatal
+        logger.error(
+            "Personal avatar provisioning failed for %s: %s",
+            user.get("user_id"),
+            provisioning_error,
+        )
+
+    from src.anubis.utils.billing.stripe_mode import (
+        reconcile_stripe_customer_for_current_mode,
+    )
+
+    await reconcile_stripe_customer_for_current_mode(request, user)
+    return user
+
+
 async def _resolve_authenticated_user(
     request: Request,
     api_key: str | None,

@@ -7225,7 +7225,11 @@ async def afterlife_mcp_server(request: Request):
             status_code=405,
             headers={"Allow": "POST"},
         )
+    import dataclasses
+
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import AFTERLIFE_ICON_PATH
     from src.anubis.utils.avatar_mcp.server import (
+        afterlife_icons,
         handle_afterlife_setup_request,
         handle_avatar_mcp_request,
     )
@@ -7250,10 +7254,15 @@ async def afterlife_mcp_server(request: Request):
     except ValueError:
         return _avatar_mcp_parse_error_response()
 
+    afterlife_logo_icons = afterlife_icons(
+        f"{_public_base_url(request)}{AFTERLIFE_ICON_PATH}"
+    )
     if connection["assistant_id"]:
         identity, backend = await _avatar_mcp_identity_and_backend(
             request, current_user, connection["assistant_id"]
         )
+        # An avatar with no reference image yet keeps the Afterlife logo.
+        identity = dataclasses.replace(identity, fallback_icons=afterlife_logo_icons)
         payload = await handle_avatar_mcp_request(
             body,
             identity=identity,
@@ -7269,10 +7278,27 @@ async def afterlife_mcp_server(request: Request):
             backend=_AfterlifeSetupBackend(
                 request, current_user, connection["connection_id"]
             ),
+            icons=afterlife_logo_icons,
         )
     if payload is None:
         return Response(status_code=202)
     return JSONResponse(content=payload, status_code=200)
+
+
+@app.get("/afterlife/icon.png")
+@app.get("/favicon.ico", include_in_schema=False)
+async def afterlife_icon():
+    """The Afterlife logo, for the connector card of an MCP client and the sign-in page."""
+    from pathlib import Path
+
+    from src.anubis.utils.avatar_mcp import server as avatar_mcp_server_module
+
+    icon_path = Path(avatar_mcp_server_module.__file__).parent / "afterlife_icon.png"
+    return Response(
+        content=await asyncio.to_thread(icon_path.read_bytes),
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @app.get("/.well-known/oauth-protected-resource")
@@ -7331,7 +7357,7 @@ _AFTERLIFE_SIGN_IN_PAGE_HEADERS = {
     "Referrer-Policy": "no-referrer",
     # No form-action directive: browsers apply form-action to the redirect that
     # answers the form, and the redirect goes to the address of the MCP client.
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+    "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
 }
 
 

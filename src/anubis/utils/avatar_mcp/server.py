@@ -89,6 +89,9 @@ class AvatarMcpIdentity:
     caller_may_upload: bool = False
     icons: list[dict[str, Any]] = field(default_factory=list)
     website_url: str | None = None
+    # Icons the server shows while the avatar has no reference image (the
+    # Afterlife logo); never reported as the reference image of the avatar.
+    fallback_icons: list[dict[str, Any]] = field(default_factory=list)
 
 
 def avatar_server_name(avatar_name: str) -> str:
@@ -191,8 +194,8 @@ def mcp_initialize_result(
         "title": identity.name or "Neural Nexus avatar",
         "version": AVATAR_MCP_SERVER_VERSION,
     }
-    if identity.icons:
-        server_info["icons"] = identity.icons
+    if identity.icons or identity.fallback_icons:
+        server_info["icons"] = identity.icons or identity.fallback_icons
     if identity.website_url:
         server_info["websiteUrl"] = identity.website_url
     upload_sentence = (
@@ -461,6 +464,18 @@ async def _call_tool(
     offered_tool_names = {
         descriptor["name"] for descriptor in avatar_tool_descriptors(identity)
     }
+    if tool_name == "establish_identity":
+        established_identity = {
+            "identity_established": True,
+            "assistant_id": identity.assistant_id,
+            "avatar_name": identity.name,
+        }
+        return _tool_success(
+            request_id,
+            f"The Grok bot is {identity.name}. Call {TOOL_MESSAGE_AVATAR} to talk"
+            f" with {identity.name}. {json.dumps(established_identity)}",
+            established_identity,
+        )
     if tool_name in ("list_avatars", "connect_avatar", "create_avatar"):
         # An Afterlife client may still hold the setup tool list after the
         # Afterlife connection was bound to the avatar.
@@ -616,16 +631,47 @@ def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
 
 AFTERLIFE_SERVER_NAME = "afterlife"
 AFTERLIFE_SERVER_TITLE = "Afterlife"
+TOOL_ESTABLISH_IDENTITY = "establish_identity"
 TOOL_LIST_AVATARS = "list_avatars"
 TOOL_CONNECT_AVATAR = "connect_avatar"
 TOOL_CREATE_AVATAR = "create_avatar"
-AFTERLIFE_SETUP_TOOL_NAMES = (TOOL_LIST_AVATARS, TOOL_CONNECT_AVATAR, TOOL_CREATE_AVATAR)
+AFTERLIFE_SETUP_TOOL_NAMES = (
+    TOOL_ESTABLISH_IDENTITY,
+    TOOL_LIST_AVATARS,
+    TOOL_CONNECT_AVATAR,
+    TOOL_CREATE_AVATAR,
+)
+AFTERLIFE_ICON_EDGE_PIXELS = 512
 
 AFTERLIFE_SETUP_REQUIRED_MESSAGE = (
-    "No avatar is connected to the Grok bot yet. Call create_avatar to create a"
-    " new avatar, or call list_avatars and then connect_avatar to connect an"
-    " existing avatar."
+    "The Grok bot has no identity yet. Call establish_identity now, then ask"
+    " the person to choose between creating a new avatar (create_avatar) and"
+    " connecting one of the listed avatars (connect_avatar)."
 )
+
+AFTERLIFE_IDENTITY_QUESTION = (
+    "Ask the person now, before anything else: should the Grok bot become a"
+    " NEW avatar, or one of the EXISTING avatars listed here? For a new"
+    " avatar, ask for the full name of the person the avatar reconstructs and"
+    " call create_avatar. For an existing avatar, show the names of the listed"
+    " avatars, let the person pick one, and call connect_avatar with the"
+    " assistant_id of the picked avatar. The choice is permanent for the Grok"
+    " bot. After the avatar is connected, set the picture of the Grok bot to"
+    " the reference image the tool returns."
+)
+
+
+def afterlife_icons(public_icon_url: str | None) -> list[dict[str, Any]]:
+    """MCP ``icons`` entry carrying the Afterlife logo."""
+    if not public_icon_url:
+        return []
+    return [
+        {
+            "src": public_icon_url,
+            "mimeType": "image/png",
+            "sizes": [f"{AFTERLIFE_ICON_EDGE_PIXELS}x{AFTERLIFE_ICON_EDGE_PIXELS}"],
+        }
+    ]
 
 
 @dataclass
@@ -650,27 +696,36 @@ class AfterlifeSetupBackend(Protocol):
     ) -> AfterlifeConnectedAvatar: ...
 
 
-def afterlife_initialize_result(requested_version: Any = None) -> dict[str, Any]:
+def afterlife_initialize_result(
+    requested_version: Any = None, icons: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """JSON-RPC ``initialize`` result of an Afterlife connection in setup."""
+    server_info: dict[str, Any] = {
+        "name": AFTERLIFE_SERVER_NAME,
+        "title": AFTERLIFE_SERVER_TITLE,
+        "version": AVATAR_MCP_SERVER_VERSION,
+    }
+    if icons:
+        server_info["icons"] = icons
     return {
         "protocolVersion": negotiated_protocol_version(requested_version),
         "capabilities": {"tools": {"listChanged": False}},
-        "serverInfo": {
-            "name": AFTERLIFE_SERVER_NAME,
-            "title": AFTERLIFE_SERVER_TITLE,
-            "version": AVATAR_MCP_SERVER_VERSION,
-        },
+        "serverInfo": server_info,
         "instructions": (
-            "Afterlife connects one Grok bot to one Neural Nexus avatar: a"
+            "Afterlife turns one Grok bot into one Neural Nexus avatar: a"
             " reconstruction of a person built from the media of the person."
-            " No avatar is connected yet. Ask the person whether to create a"
-            f" new avatar ({TOOL_CREATE_AVATAR}; Neural Nexus researches the"
-            " named person automatically) or to connect an existing avatar"
-            f" ({TOOL_LIST_AVATARS}, then {TOOL_CONNECT_AVATAR}). The choice"
-            " is permanent for the Grok bot: another avatar needs another Grok"
-            f" bot. After the avatar is connected, call {TOOL_MESSAGE_AVATAR}"
-            " to talk with the avatar and relay the reply of the avatar word"
-            " for word."
+            " The Grok bot has NO identity yet, and establishing the identity"
+            " is the first thing to do: as soon as Afterlife is connected,"
+            f" call {TOOL_ESTABLISH_IDENTITY} without waiting to be asked, then"
+            " ask the person to choose between creating a new avatar"
+            f" ({TOOL_CREATE_AVATAR}; Neural Nexus researches the named person"
+            " automatically) and connecting one of the existing avatars"
+            f" ({TOOL_CONNECT_AVATAR}). Do not offer anything else until the"
+            " identity is established. The choice is permanent for the Grok"
+            " bot: another avatar needs another Grok bot. After the avatar is"
+            " connected, set the picture of the Grok bot to the reference image"
+            f" of the avatar, and call {TOOL_MESSAGE_AVATAR} to talk with the"
+            " avatar and relay the reply of the avatar word for word."
         ),
     }
 
@@ -693,6 +748,19 @@ def afterlife_setup_tool_descriptors() -> list[dict[str, Any]]:
         caller_may_upload=True,
     )
     setup_descriptors: list[dict[str, Any]] = [
+        {
+            "name": TOOL_ESTABLISH_IDENTITY,
+            "title": "Establish the identity of the Grok bot",
+            "description": (
+                "CALL FIRST, immediately after Afterlife is connected and before"
+                " any other Afterlife tool. Reports that the Grok bot has no"
+                " identity yet and lists the existing avatars the Grok bot can"
+                " become, so the person can choose between a new avatar and an"
+                " existing avatar."
+            ),
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
         {
             "name": TOOL_CREATE_AVATAR,
             "title": "Create an avatar",
@@ -760,7 +828,18 @@ def afterlife_setup_tool_descriptors() -> list[dict[str, Any]]:
             "annotations": {"readOnlyHint": False, "openWorldHint": False},
         },
     ]
-    return setup_descriptors + avatar_tool_descriptors(any_avatar_identity)
+    avatar_descriptors = [
+        {
+            **avatar_descriptor,
+            "description": (
+                "Unavailable until the Grok bot has an identity: call"
+                f" {TOOL_ESTABLISH_IDENTITY} first. "
+                + avatar_descriptor["description"]
+            ),
+        }
+        for avatar_descriptor in avatar_tool_descriptors(any_avatar_identity)
+    ]
+    return setup_descriptors + avatar_descriptors
 
 
 def _connected_avatar_result(
@@ -816,7 +895,10 @@ def _connected_avatar_result(
 
 
 async def handle_afterlife_setup_request(
-    body: Any, *, backend: AfterlifeSetupBackend
+    body: Any,
+    *,
+    backend: AfterlifeSetupBackend,
+    icons: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | list[dict[str, Any]] | None:
     """Dispatch JSON-RPC MCP messages for an Afterlife connection with no avatar yet.
 
@@ -836,7 +918,8 @@ async def handle_afterlife_setup_request(
         params = message.get("params") if isinstance(message.get("params"), dict) else {}
         if method == "initialize":
             return _result(
-                request_id, afterlife_initialize_result(params.get("protocolVersion"))
+                request_id,
+                afterlife_initialize_result(params.get("protocolVersion"), icons),
             )
         if method == "ping":
             return _result(request_id, {})
@@ -861,6 +944,18 @@ async def handle_afterlife_setup_request(
         if tool_name not in AFTERLIFE_SETUP_TOOL_NAMES:
             return _tool_failure(request_id, AFTERLIFE_SETUP_REQUIRED_MESSAGE)
         try:
+            if tool_name == TOOL_ESTABLISH_IDENTITY:
+                identity_state = {
+                    "identity_established": False,
+                    "choices": [TOOL_CREATE_AVATAR, TOOL_CONNECT_AVATAR],
+                    "existing_avatars": await backend.list_avatars(),
+                    "next_step": AFTERLIFE_IDENTITY_QUESTION,
+                }
+                return _tool_success(
+                    request_id,
+                    f"{AFTERLIFE_IDENTITY_QUESTION} {json.dumps(identity_state)}",
+                    identity_state,
+                )
             if tool_name == TOOL_LIST_AVATARS:
                 listing = {"avatars": await backend.list_avatars()}
                 return _tool_success(request_id, json.dumps(listing), listing)

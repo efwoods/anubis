@@ -55,6 +55,9 @@ class RecordingBackend:
         self.status_requests.append(job_id)
         return {"job_id": job_id, "status": "completed"}
 
+    async def research_status(self, job_id):
+        return {"job_id": job_id, "status": "running"}
+
 
 def _portrait_data_uri(width: int = 900, height: int = 1200) -> str:
     buffer = io.BytesIO()
@@ -168,6 +171,7 @@ async def test_the_upload_tools_are_offered_to_the_creator_only():
         TOOL_GET_AVATAR_PROFILE,
         TOOL_UPLOAD_MEDIA,
         TOOL_GET_UPLOAD_STATUS,
+        "get_research_status",
     }
     assert visitor_names == {TOOL_MESSAGE_AVATAR, TOOL_GET_AVATAR_PROFILE}
 
@@ -299,92 +303,197 @@ async def test_an_unknown_method_is_a_json_rpc_error():
     assert response["error"]["code"] == -32601
 
 
-# --- Afterlife: one server address for every avatar ---------------------------
+# --- Afterlife: one server address, one avatar per connection ------------------
 
+from src.anubis.utils.avatar_mcp.afterlife_oauth import (  # noqa: E402
+    authorization_server_metadata,
+    pkce_challenge_matches,
+    protected_resource_metadata,
+    redirect_address_is_acceptable,
+    redirect_address_with_parameters,
+    render_sign_in_page,
+    unauthorized_challenge,
+    validated_client_registration,
+)
 from src.anubis.utils.avatar_mcp.server import (  # noqa: E402
+    TOOL_CONNECT_AVATAR,
+    TOOL_CREATE_AVATAR,
+    TOOL_GET_RESEARCH_STATUS,
     TOOL_LIST_AVATARS,
-    afterlife_request_calls_a_tool,
-    handle_afterlife_mcp_request,
+    AfterlifeConnectedAvatar,
+    handle_afterlife_setup_request,
 )
 
 
-async def _afterlife_call(body, identity=None, backend=None, unreachable=False):
-    async def resolve_avatar(assistant_id):
-        if unreachable:
-            raise AvatarMcpBackendError("The avatar was not found for the API key.")
-        return identity or _identity(), backend or RecordingBackend()
+class RecordingSetupBackend:
+    def __init__(self, refusal: str | None = None) -> None:
+        self.refusal = refusal
+        self.connected: list[str] = []
+        self.created: list[tuple] = []
 
-    async def list_avatars():
+    async def list_avatars(self):
         return [{"assistant_id": "assistant-1", "name": "Evan Woods"}]
 
-    return await handle_afterlife_mcp_request(
-        body, resolve_avatar=resolve_avatar, list_avatars=list_avatars
+    async def connect_avatar(self, assistant_id):
+        if self.refusal:
+            raise AvatarMcpBackendError(self.refusal)
+        self.connected.append(assistant_id)
+        return AfterlifeConnectedAvatar(identity=_identity(), icon_png_base64="aWNvbg==")
+
+    async def create_avatar(self, name, description, research_hint):
+        self.created.append((name, description, research_hint))
+        return AfterlifeConnectedAvatar(
+            identity=_identity(), research_job={"job_id": "research-1"}
+        )
+
+
+async def _setup_call(body, backend=None):
+    return await handle_afterlife_setup_request(
+        body, backend=backend or RecordingSetupBackend()
     )
 
 
 @pytest.mark.asyncio
-async def test_afterlife_initialize_names_the_server_afterlife():
-    response = await _afterlife_call(
+async def test_a_new_afterlife_connection_is_named_afterlife_and_offers_setup_tools():
+    initialize = await _setup_call(
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
     )
-    assert response["result"]["serverInfo"]["name"] == "afterlife"
-    assert response["result"]["serverInfo"]["title"] == "Afterlife"
+    assert initialize["result"]["serverInfo"]["title"] == "Afterlife"
+    listing = await _setup_call({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    tool_names = [tool["name"] for tool in listing["result"]["tools"]]
+    assert tool_names[:3] == [TOOL_CREATE_AVATAR, TOOL_LIST_AVATARS, TOOL_CONNECT_AVATAR]
+    assert TOOL_MESSAGE_AVATAR in tool_names
 
 
 @pytest.mark.asyncio
-async def test_afterlife_tools_take_an_assistant_id():
-    response = await _afterlife_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    tools = {tool["name"]: tool for tool in response["result"]["tools"]}
-    assert set(tools) == {
-        TOOL_LIST_AVATARS,
-        TOOL_MESSAGE_AVATAR,
-        TOOL_GET_AVATAR_PROFILE,
-        TOOL_UPLOAD_MEDIA,
-        TOOL_GET_UPLOAD_STATUS,
+async def test_an_avatar_tool_before_an_avatar_is_connected_is_a_tool_error():
+    response = await _setup_call(_tool_call(TOOL_MESSAGE_AVATAR, {"message": "Hi"}))
+    assert response["result"]["isError"] is True
+    assert "create_avatar" in response["result"]["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_connect_avatar_binds_and_returns_the_reference_image():
+    backend = RecordingSetupBackend()
+    response = await _setup_call(
+        _tool_call(TOOL_CONNECT_AVATAR, {"assistant_id": "assistant-1"}), backend
+    )
+    assert backend.connected == ["assistant-1"]
+    assert response["result"]["structuredContent"]["connected"] is True
+    assert response["result"]["content"][1] == {
+        "type": "image",
+        "data": "aWNvbg==",
+        "mimeType": "image/png",
     }
-    assert tools[TOOL_MESSAGE_AVATAR]["inputSchema"]["required"] == [
-        "assistant_id",
-        "message",
-    ]
-    assert "assistant_id" not in tools[TOOL_LIST_AVATARS]["inputSchema"]["properties"]
-
-
-def test_only_a_tool_call_needs_a_credential_on_afterlife():
-    assert not afterlife_request_calls_a_tool({"method": "initialize"})
-    assert not afterlife_request_calls_a_tool([{"method": "tools/list"}])
-    assert afterlife_request_calls_a_tool([{"method": "ping"}, {"method": "tools/call"}])
 
 
 @pytest.mark.asyncio
-async def test_afterlife_lists_avatars_and_messages_the_named_avatar():
-    listing = await _afterlife_call(_tool_call(TOOL_LIST_AVATARS))
-    assert listing["result"]["structuredContent"]["avatars"][0]["assistant_id"] == "assistant-1"
-
-    backend = RecordingBackend()
-    reply = await _afterlife_call(
-        _tool_call(TOOL_MESSAGE_AVATAR, {"assistant_id": "assistant-1", "message": "Hi"}),
-        backend=backend,
+async def test_create_avatar_passes_the_research_hint_and_reports_the_research_job():
+    backend = RecordingSetupBackend()
+    response = await _setup_call(
+        _tool_call(
+            TOOL_CREATE_AVATAR,
+            {"name": "Ada Lovelace", "research_hint": "mathematician"},
+        ),
+        backend,
     )
-    assert reply["result"]["structuredContent"]["thread_id"] == "thread-1"
-    assert backend.messages == [("Hi", None, None)]
+    assert backend.created == [("Ada Lovelace", None, "mathematician")]
+    summary = response["result"]["structuredContent"]
+    assert summary["created"] is True
+    assert summary["research_job"] == {"job_id": "research-1"}
+    missing_name = await _setup_call(_tool_call(TOOL_CREATE_AVATAR, {}), backend)
+    assert missing_name["result"]["isError"] is True
 
 
 @pytest.mark.asyncio
-async def test_afterlife_tool_errors_for_missing_unreachable_and_not_created_avatars():
-    missing = await _afterlife_call(_tool_call(TOOL_MESSAGE_AVATAR, {"message": "Hi"}))
-    assert missing["result"]["isError"] is True
-
-    unreachable = await _afterlife_call(
-        _tool_call(TOOL_MESSAGE_AVATAR, {"assistant_id": "x", "message": "Hi"}),
-        unreachable=True,
+async def test_a_refused_connection_is_a_tool_error():
+    response = await _setup_call(
+        _tool_call(TOOL_CONNECT_AVATAR, {"assistant_id": "x"}),
+        RecordingSetupBackend(refusal="The avatar was not found for the API key."),
     )
-    assert unreachable["result"]["isError"] is True
+    assert response["result"]["isError"] is True
 
-    backend = RecordingBackend()
-    refused = await _afterlife_call(
-        _tool_call(TOOL_UPLOAD_MEDIA, {"assistant_id": "assistant-1", "urls": ["https://example.com"]}),
-        identity=_identity(caller_may_upload=False),
-        backend=backend,
+
+@pytest.mark.asyncio
+async def test_a_bound_connection_refuses_the_setup_tools_and_names_the_avatar():
+    for setup_tool_name in (TOOL_CREATE_AVATAR, TOOL_CONNECT_AVATAR, TOOL_LIST_AVATARS):
+        response = await _call(_tool_call(setup_tool_name, {"name": "Someone"}))
+        assert response["result"]["isError"] is True
+        assert "new Grok bot" in response["result"]["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_the_creator_can_follow_the_research_of_the_avatar():
+    response = await _call(_tool_call(TOOL_GET_RESEARCH_STATUS, {"job_id": "research-1"}))
+    assert response["result"]["structuredContent"]["status"] == "running"
+
+
+@pytest.mark.asyncio
+async def test_get_avatar_profile_attaches_the_reference_image():
+    icons = avatar_icons(reference_image_icon_data_uri(_portrait_data_uri()))
+    response = await _call(
+        _tool_call(TOOL_GET_AVATAR_PROFILE), identity=_identity(icons=icons)
     )
-    assert refused["result"]["isError"] is True
-    assert backend.uploads == []
+    assert response["result"]["content"][1]["type"] == "image"
+
+
+def test_pkce_s256_verification():
+    # RFC 7636 appendix B.
+    verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert pkce_challenge_matches(verifier, challenge)
+    assert not pkce_challenge_matches(verifier + "x", challenge)
+    assert not pkce_challenge_matches("", challenge)
+
+
+def test_redirect_addresses_must_be_https_or_loopback():
+    assert redirect_address_is_acceptable("https://grok.example/callback")
+    assert redirect_address_is_acceptable("http://127.0.0.1:8123/callback")
+    assert not redirect_address_is_acceptable("http://grok.example/callback")
+    assert not redirect_address_is_acceptable("https://grok.example/callback#fragment")
+    assert not redirect_address_is_acceptable("javascript:alert(1)")
+
+
+def test_client_registration_is_validated():
+    registration = validated_client_registration(
+        {"client_name": "Grok", "redirect_uris": ["https://grok.example/callback"]}
+    )
+    assert registration["redirect_addresses"] == ["https://grok.example/callback"]
+    for bad_registration in (None, {}, {"redirect_uris": []}, {"redirect_uris": ["http://evil.example"]}):
+        with pytest.raises(ValueError):
+            validated_client_registration(bad_registration)
+
+
+def test_the_redirect_keeps_the_existing_query_and_adds_the_answer():
+    redirect = redirect_address_with_parameters(
+        "https://grok.example/callback?tenant=1", {"code": "abc", "state": None}
+    )
+    assert redirect == "https://grok.example/callback?tenant=1&code=abc"
+
+
+def test_the_metadata_points_at_the_afterlife_sign_in():
+    base_url = "https://api.example"
+    assert protected_resource_metadata(base_url)["authorization_servers"] == [base_url]
+    metadata = authorization_server_metadata(base_url)
+    assert metadata["authorization_endpoint"] == f"{base_url}/afterlife/oauth/authorize"
+    assert metadata["code_challenge_methods_supported"] == ["S256"]
+    assert (
+        f'resource_metadata="{base_url}/.well-known/oauth-protected-resource/afterlife/mcp"'
+        in unauthorized_challenge(base_url)
+    )
+
+
+def test_the_sign_in_page_escapes_the_client_name_and_offers_one_click():
+    page = render_sign_in_page(
+        authorization_request_identifier="request-1",
+        client_name="<script>alert(1)</script>",
+    )
+    assert "<script>alert(1)</script>" not in page
+    assert 'type="password"' in page
+    one_click_page = render_sign_in_page(
+        authorization_request_identifier="request-1",
+        client_name="Grok",
+        signed_in_email="person@example.com",
+    )
+    assert 'value="continue"' in one_click_page
+    assert 'type="password"' not in one_click_page

@@ -174,10 +174,12 @@ def redirect_address_with_parameters(redirect_address: str, parameters: dict[str
     return urlunsplit(parts._replace(query=urlencode(query)))
 
 
-def protected_resource_metadata(base_url: str) -> dict[str, Any]:
-    """RFC 9728 metadata of the Afterlife MCP endpoint."""
+def protected_resource_metadata(
+    base_url: str, resource_path: str = AFTERLIFE_MCP_PATH
+) -> dict[str, Any]:
+    """RFC 9728 metadata of the Afterlife MCP endpoint at ``resource_path``."""
     return {
-        "resource": f"{base_url}{AFTERLIFE_MCP_PATH}",
+        "resource": f"{base_url}{resource_path}",
         "authorization_servers": [base_url],
         "bearer_methods_supported": ["header"],
         "scopes_supported": [AFTERLIFE_SCOPE],
@@ -203,11 +205,13 @@ def authorization_server_metadata(base_url: str) -> dict[str, Any]:
     }
 
 
-def unauthorized_challenge(base_url: str, invalid_token: bool = False) -> str:
+def unauthorized_challenge(
+    base_url: str, invalid_token: bool = False, resource_path: str = AFTERLIFE_MCP_PATH
+) -> str:
     """``WWW-Authenticate`` header sending an MCP client to the sign-in."""
     challenge = (
         'Bearer realm="Afterlife", resource_metadata='
-        f'"{base_url}{PROTECTED_RESOURCE_METADATA_PATH}{AFTERLIFE_MCP_PATH}"'
+        f'"{base_url}{PROTECTED_RESOURCE_METADATA_PATH}{resource_path}"'
     )
     if invalid_token:
         challenge += ', error="invalid_token"'

@@ -391,6 +391,33 @@ class ContentSituationClassification(BaseModel):
             "if one can be identified. Null otherwise."
         )
     )
+    source_relation_to_avatar: Optional[
+        Literal[
+            "avatar_verbatim_words",
+            "avatar_work_in_translation",
+            "about_avatar",
+            "navigation_or_index",
+            "unrelated_to_avatar",
+            "uncertain",
+        ]
+    ] = Field(
+        description=(
+            "How the text relates to the avatar named in the <AVATAR> block. "
+            "Null when the input carries no <AVATAR> block."
+        )
+    )
+    translator_name: Optional[str] = Field(
+        description=(
+            "The name of the translator the text itself credits, when the text "
+            "is a translation. Null otherwise."
+        )
+    )
+    work_title: Optional[str] = Field(
+        description=(
+            "The title of the work the text is, or is a part of, when the text "
+            "states a title. Null otherwise."
+        )
+    )
 
 
 class PersonalAvatarRelevance(BaseModel):
@@ -595,6 +622,24 @@ This is the category for line-separated text from a single speaker when the line
 7. Select the single best-matching `classified_situation` based on the DOMINANT mode of the text. If `dialogue` was eliminated in step 2, choose between `tweets_or_quotes`, `monologue`, and `biographical_facts`.
 8. Write clear, evidence-based reasoning that cites specific phrases or structural cues from the text. If you chose `dialogue`, your reasoning MUST quote the two or more explicit speaker labels and the statements directly attributed to each.
  
+# Relation of the text to the avatar
+
+Some inputs open with an `<AVATAR>` block naming the avatar the text was submitted for, and sometimes a `<SOURCE>` block stating the address of the text and the title, author, and translator that the publisher of the text credits. The `<AVATAR>` block and the `<SOURCE>` block are context about the text. The `<AVATAR>` block and the `<SOURCE>` block are not part of the text and are never classified.
+
+- When the input carries NO `<AVATAR>` block, set `source_relation_to_avatar` to null.
+- When the input carries an `<AVATAR>` block, choose exactly ONE `source_relation_to_avatar`:
+  - `avatar_verbatim_words`: the text is the avatar's own words in the language the avatar wrote or spoke the words in (a speech, a post, a letter, a book in the original language).
+  - `avatar_work_in_translation`: the text is a work the avatar authored, rendered into another language by a translator. The ideas and the argument are the avatar's; the wording is the translator's. A work by an ancient or foreign-language author that reads in modern English is a translation even when the text names no translator.
+  - `about_avatar`: another author describes the avatar (a biography, an encyclopedia article, a commentary, a study guide, a review).
+  - `navigation_or_index`: the text is a list of links, a table of contents, a catalogue, a search page, a help page, a shop page, or a copyright notice. The text holds titles and labels instead of the content of a work.
+  - `unrelated_to_avatar`: the text is by and about somebody other than the avatar, including a different person who shares the name of the avatar.
+  - `uncertain`: the text does not give enough evidence to choose one of the five relations above.
+- The avatar is the person described in the `<AVATAR>` block. A different person with the same name is NOT the avatar: when the era, profession, or place of the author of the text contradicts the description of the avatar, choose `unrelated_to_avatar`.
+- Authorship credited in the `<SOURCE>` block counts as evidence. A text credited to the avatar with a credited translator is `avatar_work_in_translation`.
+- Set `translator_name` to the translator credited in the `<SOURCE>` block or in the text; otherwise null. Do NOT invent a translator.
+- Set `work_title` to the title credited in the `<SOURCE>` block or stated in the text; otherwise null.
+- `classified_situation` is still chosen from the form of the text alone, by the rules above. A treatise or essay the avatar authored, in the original language or in translation, is a `monologue`.
+
 # Output Format
 
 Return a structured object with the following fields:
@@ -602,6 +647,9 @@ Return a structured object with the following fields:
 - `reasoning`: step-by-step reasoning that cites specific evidence from the text.
 - `has_identifiable_target`: `true` when a single named individual is the clear subject or primary speaker, otherwise `false`.
 - `target_name`: the full name (or best identifier) of the primary target individual if one can be identified; otherwise `null`. Use only names that appear explicitly in the text.
+- `source_relation_to_avatar`: exactly one of `avatar_verbatim_words`, `avatar_work_in_translation`, `about_avatar`, `navigation_or_index`, `unrelated_to_avatar`, `uncertain` when the input carries an `<AVATAR>` block; otherwise `null`.
+- `translator_name`: the credited translator when the text is a translation; otherwise `null`.
+- `work_title`: the stated title of the work; otherwise `null`.
 
 # Examples
 

@@ -442,9 +442,9 @@ class GlobalContext:
     )
 
     enable_document_analysis: str = field(
-        default="TRUE",
+        default="FALSE",
         metadata={
-            "description": "TRUE to run the analyze_documents branch (OCEAN, emotional triggers, standardized questions, narrative analyzers) in process_media_graph. FALSE skips it entirely; documents are still indexed via the direct convert->index_docs path. Env ENABLE_DOCUMENT_ANALYSIS."
+            "description": "TRUE to run the analyze_documents branch (OCEAN, emotional triggers, standardized questions, narrative analyzers) in process_media_graph. FALSE skips the analyze_documents branch entirely; documents are still indexed via the direct convert->index_docs path. The analyze_documents branch is off by default since 2026-12-07 until the analyze_documents branch is refactored: the fan-out spends nineteen to twenty-nine model calls per document chunk with no document cap and no concurrency bound, so one long book launches several thousand calls at once. Env ENABLE_DOCUMENT_ANALYSIS."
         },
     )
 
@@ -1452,6 +1452,27 @@ class GlobalContext:
         default=0.5,
         metadata={
             "description": "How strongly a page must belong to the avatar's person before it is ingested and its links followed, from 0 to 1. Raising it makes the crawl stricter about what counts as the person's own content. Env SOCIAL_CRAWL_RELEVANCE_MINIMUM_SCORE."
+        },
+    )
+
+    index_page_crawl_maximum_depth: int = field(
+        default=2,
+        metadata={
+            "description": "How many levels out from an index page the crawl started by crawl_links on POST /update_avatar_identity_with_media may walk. The index page is level zero; a page linked from the index page is level one. Env INDEX_PAGE_CRAWL_MAXIMUM_DEPTH."
+        },
+    )
+
+    index_page_crawl_maximum_pages: int = field(
+        default=100,
+        metadata={
+            "description": "Ceiling on the pages one index page crawl may fetch while looking for primary sources, counting pages that are fetched and then dropped. Env INDEX_PAGE_CRAWL_MAXIMUM_PAGES."
+        },
+    )
+
+    index_page_crawl_request_delay_seconds: float = field(
+        default=0.5,
+        metadata={
+            "description": "Seconds the index page crawl waits between two page fetches. The index page crawl reads one host one page at a time, so the delay keeps the index page crawl polite to a small public archive. Env INDEX_PAGE_CRAWL_REQUEST_DELAY_SECONDS."
         },
     )
 

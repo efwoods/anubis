@@ -456,6 +456,13 @@ async def run_single_item_job(
         # video that failed (e.g. missing reference audio) would still report
         # "completed". See convert_media_list_to_text_document.
         item_errors: List[str] = []
+        # Items verified against the avatar and not indexed: ``rejected`` when
+        # the text is not a source for the avatar (navigation, a namesake),
+        # ``needs_review`` when the verification could not decide.
+        items_not_indexed: Dict[str, List[Dict[str, Any]]] = {
+            "rejected": [],
+            "needs_review": [],
+        }
         last_complete: Optional[Dict[str, Any]] = None
 
         # index_docs does not raise on per-file indexing failures; it reports
@@ -495,6 +502,18 @@ async def run_single_item_job(
                 stage = payload.get("stage")
                 if stage == "item_error":
                     item_errors.append(str(payload.get("error") or "unknown"))
+                elif stage in ("item_rejected", "item_needs_review"):
+                    items_not_indexed[
+                        "rejected" if stage == "item_rejected" else "needs_review"
+                    ].append(
+                        {
+                            "filename": payload.get("filename") or child.filename,
+                            "source_relation_to_avatar": payload.get(
+                                "source_relation_to_avatar"
+                            ),
+                            "reason": payload.get("reason"),
+                        }
+                    )
                 elif stage == "moderation_violation":
                     child.moderation_violation = {
                         "violation": True,
@@ -557,12 +576,23 @@ async def run_single_item_job(
                     "indexed": indexed,
                     "skipped": skipped,
                     "errors": item_errors or None,
+                    "rejected": items_not_indexed["rejected"] or None,
+                    "needs_review": items_not_indexed["needs_review"] or None,
                     "filename": child.filename,
                     "namespace_filename": child.namespace_filename,
                     "message": (
                         "Item already indexed; skipped"
                         if (indexed == 0 and skipped)
-                        else "Media processed and indexed successfully"
+                        else (
+                            "Not a source for the avatar; nothing was indexed"
+                            if (not indexed and items_not_indexed["rejected"])
+                            else (
+                                "The relation of the item to the avatar could not "
+                                "be verified; nothing was indexed"
+                                if (not indexed and items_not_indexed["needs_review"])
+                                else "Media processed and indexed successfully"
+                            )
+                        )
                     ),
                 },
             )
@@ -873,7 +903,7 @@ async def run_batch_media_job(
                         {
                             "type": "media_progress",
                             "stage": "item_error",
-                            "error": f"playlist expansion failed: {exc}",
+                            "error": f"expansion into items failed: {exc}",
                         },
                     )
                     continue

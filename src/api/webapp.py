@@ -4120,6 +4120,91 @@ async def lift_banned_account(
     return {"lifted": True, "ban": lifted}
 
 
+def _unfinished_in_memory_job_identifiers(
+    application_state: Any, assistant_identifier: str
+) -> dict[str, list[str]]:
+    """Return the unfinished research and media job identifiers for one avatar.
+
+    Both registries are per-process dictionaries of job objects carrying
+    ``assistant_id`` and ``finished_at``; ``finish_job`` in
+    ``src/api/research_jobs.py`` and ``src/api/media_jobs.py`` stamps
+    ``finished_at`` for every terminal status (completed, error, cancelled), so
+    a job without ``finished_at`` is queued or running.
+    """
+    unfinished_job_identifiers: dict[str, list[str]] = {}
+    for registry_name in ("research_jobs", "media_jobs"):
+        registry = getattr(application_state, registry_name, None) or {}
+        unfinished_job_identifiers[registry_name] = [
+            str(job.job_id)
+            for job in list(registry.values())
+            if str(getattr(job, "assistant_id", "") or "") == assistant_identifier
+            and getattr(job, "finished_at", None) is None
+        ]
+    return unfinished_job_identifiers
+
+
+@app.post("/admin/avatars/{assistant_id}/reassign_identifier")
+async def reassign_avatar_identifier_route(
+    request: Request,
+    assistant_id: str,
+    new_assistant_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Re-key one avatar to a chosen assistant identifier. Administrator only.
+
+    ``POST /create_avatar`` always generates a random assistant identifier;
+    this route moves a freshly created avatar under a specific UUID. The avatar
+    must be idle: a research job or a media job still running for the avatar
+    holds the old assistant identifier in memory and would write rows under
+    the old assistant identifier after the re-key, so an unfinished job
+    answers 409. Every other refusal (an invalid UUID, a taken identifier, a
+    personal avatar, an avatar with conversation threads) comes from
+    ``reassign_avatar_identifier`` and keeps the status code of the refusal.
+    """
+    from src.anubis.utils.avatar_identifier_reassignment import (
+        AvatarIdentifierReassignmentError,
+        reassign_avatar_identifier,
+    )
+
+    _refuse_unless_administrator(request, current_user)
+    old_assistant_identifier = assistant_id.strip()
+    unfinished_job_identifiers = _unfinished_in_memory_job_identifiers(
+        request.app.state, old_assistant_identifier
+    )
+    if any(unfinished_job_identifiers.values()):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "The avatar still has unfinished jobs. Wait for the "
+                "jobs to finish, or cancel the jobs, before re-keying the avatar.",
+                "unfinished_jobs": unfinished_job_identifiers,
+            },
+        )
+
+    headers = {"API-KEY": f"{current_user['API_KEY']}"}
+    try:
+        reassignment_counts = await reassign_avatar_identifier(
+            pool=request.app.state.pool,
+            langgraph_sdk_client=get_client(headers=headers),
+            old_assistant_identifier=old_assistant_identifier,
+            new_assistant_identifier=new_assistant_id,
+            headers=headers,
+        )
+    except AvatarIdentifierReassignmentError as refusal:
+        raise HTTPException(
+            status_code=refusal.status_code, detail=str(refusal)
+        ) from refusal
+
+    # The re-key wrote the store with raw SQL, so the process-local
+    # read-through cache still holds entries (and cached misses) for both
+    # assistant identifiers.
+    invalidate_store_cache_for_assistant(old_assistant_identifier)
+    invalidate_store_cache_for_assistant(
+        reassignment_counts["new_assistant_identifier"]
+    )
+    return {"reassigned": True, **reassignment_counts}
+
+
 def _auth0_user_id_for_customer(
     stripe_client, customer_id: Optional[str]
 ) -> Optional[str]:
@@ -8716,8 +8801,16 @@ async def create_avatar(
     location_name: Optional[str] = None,
     geofence_radius_meters: Optional[float] = None,
     research_hint: Optional[str] = None,
+    start_research: bool = True,
     current_user: dict = Depends(get_current_user),
 ):
+
+    # ``start_research=false`` creates the avatar without starting the research
+    # job, for the flow "create, re-key the avatar with
+    # POST /admin/avatars/{assistant_id}/reassign_identifier, then start the
+    # research on the final assistant identifier with
+    # POST /avatar/{assistant_id}/deep_research". A research job started here
+    # would hold the generated assistant identifier and block the re-key.
 
     # If the avatar is of the individual, then the avatar is allowed to be made public.
     # Reference image, audio, and third-party authenticated account is required to create a shareable avatar. Limited to one shareable avatar of themselves.
@@ -8803,7 +8896,7 @@ async def create_avatar(
         # research failure must not turn that into a 500 the client reads as
         # "no avatar exists".
         research_job_body = None
-        if _research_on_create_enabled(context):
+        if start_research and _research_on_create_enabled(context):
             try:
                 research_job = _start_deep_research_job(
                     app.state,
@@ -17662,6 +17755,94 @@ async def _expand_youtube_playlist_to_media_entries(
     return media_entries
 
 
+async def _expand_index_page_to_media_entries(
+    index_page_url: str,
+    *,
+    user_id: str,
+    assistant_id: str,
+    avatar_name: Optional[str],
+    avatar_description: Optional[str],
+    current_user: dict,
+) -> list:
+    """Walk one index page and return one media entry per primary source found.
+
+    The index page itself is never returned: an index page holds link titles,
+    not content. Each address the walk keeps becomes an ordinary ``page_url``
+    entry — a child job with progress, cancel and the already-indexed skip —
+    stamped ``discovered_by_index_page_crawl`` so the media graph verifies the
+    text of the address against the avatar before routing the text
+    (``process_text_to_document``).
+
+    The children are estimated and checked against the remaining allotment
+    here, because the batch was estimated before the children were known.
+    """
+    from src.anubis.utils.subscriptions.crawl import judge_relevance
+    from src.anubis.utils.web_crawl.index_page_crawl import (
+        discover_primary_source_links,
+    )
+
+    crawl_context = GlobalContext()
+
+    async def judge_page(page_url: str, page_text: str) -> dict:
+        from src.anubis.utils.classes.URLDocumentLoaderClass import (
+            _visible_text_from_html,
+        )
+
+        return await judge_relevance(
+            crawl_context,
+            url=page_url,
+            avatar_name=avatar_name,
+            avatar_description=avatar_description,
+            page_text=_visible_text_from_html(page_text),
+        )
+
+    crawl_outcome = await discover_primary_source_links(
+        index_page_url,
+        judge_page=judge_page,
+        maximum_depth=int(crawl_context.index_page_crawl_maximum_depth or 2),
+        maximum_pages=int(crawl_context.index_page_crawl_maximum_pages or 100),
+        request_delay_seconds=float(
+            crawl_context.index_page_crawl_request_delay_seconds or 0.0
+        ),
+        relevance_minimum_score=float(
+            crawl_context.social_crawl_relevance_minimum_score or 0.5
+        ),
+    )
+    for dropped_page in crawl_outcome.dropped:
+        logger.info(
+            "Index page crawl of %s dropped %s: %s",
+            index_page_url,
+            dropped_page["url"],
+            dropped_page["reason"],
+        )
+
+    media_entries: list = []
+    for primary_source_link in crawl_outcome.primary_source_links:
+        media_entry = _lightweight_url_media_entry(
+            primary_source_link.url, user_id=user_id, assistant_id=assistant_id
+        )
+        media_entry["discovered_by_index_page_crawl"] = True
+        media_entry["index_page_url"] = index_page_url
+        media_entries.append(media_entry)
+    logger.info(
+        "Index page crawl of %s fetched %d page(s) and kept %d primary source(s)",
+        index_page_url,
+        crawl_outcome.pages_fetched,
+        len(media_entries),
+    )
+    if not media_entries:
+        return []
+
+    estimated_child_tokens = await _estimate_media_entries_tokens(media_entries)
+    await enforce_remaining_allotment(
+        app.state,
+        current_user,
+        UsageMeter.DOCUMENT_UPLOAD_TOKENS,
+        estimated_request_tokens=estimated_child_tokens,
+    )
+    return media_entries
+
+
 async def _build_media_entries_for_url(
     url_clean: str,
     *,
@@ -18309,8 +18490,14 @@ async def _start_media_batch(
     create_reference_media_from_playlist: bool = False,
     reference_media: bool = False,
     voice_upload: bool = False,
+    index_page_urls: Optional[list[str]] = None,
 ) -> dict:
     """Estimate, enforce, meter, and start one media batch; return the 202 body.
+
+    ``index_page_urls`` are index pages to walk in the background: each
+    primary source an index page links to becomes a child job of the batch
+    (``_expand_index_page_to_media_entries``), and no index page is ingested
+    as content.
 
     With ``voice_upload`` (media added from the Voice section) an item the
     avatar already holds is not skipped: the avatar's speech is cut from the
@@ -18559,7 +18746,23 @@ async def _start_media_batch(
         )
         for playlist_url in playlist_urls
     ]
-
+    # Index pages are walked in the background the same way: each primary
+    # source an index page links to becomes a child job under this master.
+    index_page_assistant_context = (config.get("configurable") or {}).get(
+        "assistant_ctx"
+    ) or {}
+    deferred_expanders.extend(
+        functools.partial(
+            _expand_index_page_to_media_entries,
+            index_page_url,
+            user_id=user_id,
+            assistant_id=assistant_id,
+            avatar_name=index_page_assistant_context.get("name"),
+            avatar_description=index_page_assistant_context.get("description"),
+            current_user=current_user,
+        )
+        for index_page_url in (index_page_urls or [])
+    )
 
     async def _ban_uploader_for_violation(verdict: dict) -> None:
         """Ban the uploader after the graph refused an item of this batch.
@@ -18877,6 +19080,7 @@ async def update_avatar_identity_with_media(
     create_reference_media_from_playlist: Annotated[bool, Form()] = False,
     reference_media: Annotated[bool, Form()] = False,
     voice_upload: Annotated[bool, Form()] = False,
+    crawl_links: Annotated[bool, Form()] = False,
     current_user: dict = Depends(get_current_user),
 ):
     # Context user_id, assistant_id
@@ -18915,6 +19119,16 @@ async def update_avatar_identity_with_media(
     **exactly one** file or URL (a reference clip/image is a single item): the file
     or URL must be an allowed still image, or resolve to ``audio/*`` or ``video/*``
     (YouTube watch/shorts links included), respectively.
+
+    With **crawl_links=true** each ``url`` is an **index page** (a list of the works
+    of an author, a table of contents). The index page is never ingested: the
+    links of the index page are followed on the same host, and each primary
+    source found becomes one item of the batch. The text of each item is verified
+    against the avatar before routing (``source_relation_to_avatar``): a work of
+    the avatar in translation is stored as translated quotes, text about the
+    avatar becomes identity facts, and navigation or unrelated text is reported
+    on the item as ``rejected`` and not indexed. ``crawl_links`` takes ``url``
+    values only.
 
     With **create_reference_media_from_playlist=true** the batch has **no single target speaker**:
     every detected speaker is the avatar. Audio/video items are still diarized (so
@@ -19036,6 +19250,43 @@ async def update_avatar_identity_with_media(
                     "reference_audio, or create_reference_media_from_playlist: "
                     "reference media is consultable knowledge, not identity "
                     "or a speaker designation."
+                ),
+            )
+
+        if crawl_links and (
+            non_empty_files
+            or not input_urls
+            or reference_image
+            or reference_audio
+            or reference_media
+            or create_reference_media_from_playlist
+            or voice_upload
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "crawl_links takes one or more url values and nothing else: "
+                    "each url is an index page whose links are followed, so "
+                    "crawl_links cannot be combined with files, reference_image, "
+                    "reference_audio, reference_media, "
+                    "create_reference_media_from_playlist, or voice_upload."
+                ),
+            )
+        if crawl_links:
+            # Each url is an index page. The index pages are walked in the
+            # background and only the primary sources the index pages link to
+            # are ingested; the SSRF guard runs on every fetch of the walk.
+            return JSONResponse(
+                status_code=202,
+                content=await _start_media_batch(
+                    user_id=user_id,
+                    assistant_id=assistant_id,
+                    config=config,
+                    media_files=[],
+                    playlist_urls=[],
+                    rejected_items=[],
+                    current_user=current_user,
+                    index_page_urls=list(input_urls),
                 ),
             )
 
@@ -20639,6 +20890,8 @@ async def get_avatar_research_bootstrap(
                 "voice_attempted": bool(outcome.get("voice")),
                 "voice_acquired": bool(voice.get("acquired")),
                 "voice_reason": voice.get("reason"),
+                "voice_skipped": voice.get("skipped"),
+                "portrait_depiction_kind": portrait.get("depiction_kind"),
                 "voice_source_url": voice.get("source_url"),
                 "voice_title": voice.get("title"),
             },

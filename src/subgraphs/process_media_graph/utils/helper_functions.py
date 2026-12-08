@@ -1225,6 +1225,204 @@ async def process_nontarget_text_to_identity_documents(
     return documents
 
 
+SOURCE_RELATIONS_NOT_INDEXED = ("navigation_or_index", "unrelated_to_avatar")
+
+
+def source_relation_metadata(situation_response: Dict[str, Any]) -> Dict[str, Any]:
+    """Return the avatar-relation fields of a classification that are present.
+
+    The fields are ``source_relation_to_avatar``, ``translator_name`` and
+    ``work_title``. A field the classifier left empty is omitted, so a value
+    already on the media item metadata (a translator read from an archive
+    header) is not overwritten with nothing.
+    """
+    return {
+        field_name: situation_response[field_name]
+        for field_name in ("source_relation_to_avatar", "translator_name", "work_title")
+        if situation_response.get(field_name)
+    }
+
+
+def _source_not_indexed_document(
+    media_item: Dict[str, Any],
+    *,
+    status: str,
+    source_relation_to_avatar: str,
+    reason: str,
+) -> Document:
+    """Build the single marker Document for a crawled item that is not indexed.
+
+    ``status`` is ``rejected`` (the text is not a source for the avatar) or
+    ``needs_review`` (the verification could not decide). The conversion node
+    reports the marker Document on the media job and indexes nothing.
+    """
+    item_metadata = media_item.get("metadata", {}) or {}
+    return Document(
+        page_content="",
+        metadata={
+            "status": status,
+            "source_relation_to_avatar": source_relation_to_avatar,
+            "reason": reason,
+            "filename": item_metadata.get("filename", ""),
+            "namespace_filename": item_metadata.get("namespace_filename", ""),
+        },
+    )
+
+
+async def _convert_index_page_crawl_item_to_documents(
+    *,
+    text_content: str,
+    classification_input: str,
+    user_id: str,
+    assistant_id: str,
+    media_item: Dict[str, Any],
+    namespace_filename: str,
+    avatar_name: str,
+    avatar_description: Optional[str],
+    source_details: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Verify one crawled text against the avatar and route the text by the verdict.
+
+    Returns ``{"documents": [...], "situation_response": {...}}``. ``documents``
+    is ``None`` only for ``avatar_verbatim_words``: the caller then runs the
+    ordinary routing with the classification already paid for.
+
+    Routing by ``source_relation_to_avatar``:
+        * ``avatar_work_in_translation`` -> chunked into ``quote``, marked
+          ``translated`` and not verbatim, never adapter training data: the
+          argument is the avatar's and the wording is the translator's.
+        * ``about_avatar`` -> first-person ``identity`` facts about the avatar.
+        * ``navigation_or_index`` / ``unrelated_to_avatar`` -> one ``rejected``
+          marker Document; nothing is indexed.
+        * ``uncertain``, a missing relation, or a failed classification -> one
+          ``needs_review`` marker Document; nothing is indexed.
+    """
+    try:
+        situation_response = await ContentSituationClassificationClass().classify(
+            classification_input,
+            avatar_name=avatar_name,
+            avatar_description=avatar_description,
+            source_details=source_details,
+        )
+    except Exception as classification_error:  # noqa: BLE001 - report, never guess
+        logger.warning(
+            "Avatar relation classification failed for %s: %s",
+            (media_item.get("metadata", {}) or {}).get("filename", ""),
+            classification_error,
+        )
+        return {
+            "documents": [
+                _source_not_indexed_document(
+                    media_item,
+                    status="needs_review",
+                    source_relation_to_avatar="uncertain",
+                    reason=f"The verification call failed: {classification_error}",
+                )
+            ],
+            "situation_response": {},
+        }
+
+    source_relation = situation_response.get("source_relation_to_avatar") or "uncertain"
+    situation_reasoning = str(situation_response.get("reasoning") or "")
+    logger.info(
+        "Index page crawl item %s -> source_relation_to_avatar=%s",
+        (media_item.get("metadata", {}) or {}).get("filename", ""),
+        source_relation,
+    )
+
+    if source_relation == "avatar_verbatim_words":
+        return {"documents": None, "situation_response": situation_response}
+
+    if source_relation in SOURCE_RELATIONS_NOT_INDEXED:
+        return {
+            "documents": [
+                _source_not_indexed_document(
+                    media_item,
+                    status="rejected",
+                    source_relation_to_avatar=source_relation,
+                    reason=situation_reasoning,
+                )
+            ],
+            "situation_response": situation_response,
+        }
+
+    relation_metadata = {
+        "classified_situation": situation_response.get("classified_situation", ""),
+        "classification_reasoning": situation_reasoning,
+        "is_menu_or_religious_text": False,
+        "target_name": avatar_name,
+        **source_relation_metadata(situation_response),
+        "source_relation_to_avatar": source_relation,
+    }
+
+    if source_relation == "avatar_work_in_translation":
+        documents = await process_text_media_item_target_for_vectorstore(
+            media_item=media_item,
+            user_id=user_id,
+            assistant_id=assistant_id,
+            classification_metadata=relation_metadata,
+            use_semantic_chunks=False,
+            namespace="quote",
+        )
+        for document in documents:
+            document.metadata.update(
+                {
+                    "vectorstore_acceptable": True,
+                    # The wording of a translation is the translator's, so a
+                    # translation is never adapter training data for the
+                    # sentence structure of the avatar.
+                    "adapter_acceptable": False,
+                    "adapter_formatted": False,
+                    "analysis_acceptable": True,
+                    "synthetic": False,
+                    "translated": True,
+                    "verbatim_words_of_target": False,
+                    "namespace_filename": namespace_filename,
+                }
+            )
+        return {"documents": documents, "situation_response": situation_response}
+
+    if source_relation == "about_avatar":
+        documents = await process_nontarget_text_to_identity_documents(
+            text_content,
+            user_id=user_id,
+            assistant_id=assistant_id,
+            media_item=media_item,
+            target_name=avatar_name,
+        )
+        for document in documents:
+            document.metadata.update(
+                {
+                    "source_relation_to_avatar": source_relation,
+                    "namespace_filename": namespace_filename,
+                }
+            )
+        return {"documents": documents, "situation_response": situation_response}
+
+    return {
+        "documents": [
+            _source_not_indexed_document(
+                media_item,
+                status="needs_review",
+                source_relation_to_avatar="uncertain",
+                reason=situation_reasoning
+                or "The verification could not decide how the text relates to the avatar.",
+            )
+        ],
+        "situation_response": situation_response,
+    }
+
+
+def metadata_without_raw_page_markup(metadata: Any) -> Any:
+    """Return a copy of ``metadata`` without the ``raw_html`` key.
+
+    A value that is not a dictionary is returned unchanged.
+    """
+    if not isinstance(metadata, dict):
+        return metadata
+    return {key: value for key, value in metadata.items() if key != "raw_html"}
+
+
 async def process_text_to_document(
     metadata,
     user_id,
@@ -1232,8 +1430,18 @@ async def process_text_to_document(
     media_item,
     store: BaseStore,
     namespace_hint: Optional[str] = None,
+    avatar_name: Optional[str] = None,
+    avatar_description: Optional[str] = None,
 ) -> List[Document]:
     """Reference-document gate, then content-situation classifier, then route to chunkers.
+
+    ``avatar_name`` and ``avatar_description`` anchor the classification to
+    the avatar the text was uploaded for: the content-situation classifier then
+    also reports ``source_relation_to_avatar`` (the avatar's verbatim words, a
+    work of the avatar in translation, text about the avatar, navigation, or
+    unrelated text), which is stamped on every produced Document. A media item
+    found by walking an index page (``discovered_by_index_page_crawl``) is
+    ROUTED by that relation, see ``_convert_index_page_crawl_item_to_documents``.
 
     Routing rules:
         * Reference (menu / holy text) -> ``document`` namespace, full chunked text.
@@ -1285,6 +1493,16 @@ async def process_text_to_document(
     # classifiers below when the page is not a subject page or extraction is
     # disabled. namespace_hint (predetermined identity content) bypasses this.
     raw_html = (media_item.get("metadata", {}) or {}).get("raw_html")
+    # The raw page markup is working input for the structured web extraction
+    # only. Every document builder below copies the media item metadata into
+    # each chunk, so the raw page markup is removed from the media item
+    # metadata here: a 467 KB book page otherwise stores 467 KB of markup on
+    # every one of the chunks of the book page.
+    media_item = {
+        **media_item,
+        "metadata": metadata_without_raw_page_markup(media_item.get("metadata")),
+    }
+    metadata = metadata_without_raw_page_markup(metadata)
     if raw_html and namespace_hint is None:
         from src.anubis.utils.context import GlobalContext
 
@@ -1333,8 +1551,54 @@ async def process_text_to_document(
                     structured_error,
                 )
 
-    reference_classifier = ReferenceDocumentClassificationClass()
-    reference_response = await reference_classifier.classify(classification_input)
+    # A media item found by walking an index page is verified against the
+    # avatar before anything else: the relation of the text to the avatar
+    # decides the route, and text that is not a source for the avatar is
+    # rejected instead of stored.
+    item_metadata_for_crawl = media_item.get("metadata", {}) or {}
+    discovered_by_index_page_crawl = bool(
+        item_metadata_for_crawl.get("discovered_by_index_page_crawl")
+    ) and namespace_hint is None and bool((avatar_name or "").strip())
+    source_details_for_classifier = {
+        "address": item_metadata_for_crawl.get("source")
+        or item_metadata_for_crawl.get("filename"),
+        "title credited by the publisher": item_metadata_for_crawl.get("work_title"),
+        "author credited by the publisher": item_metadata_for_crawl.get(
+            "work_author_name"
+        ),
+        "translator credited by the publisher": item_metadata_for_crawl.get(
+            "translator_name"
+        ),
+    }
+    verified_situation_response: Optional[dict] = None
+    if discovered_by_index_page_crawl:
+        crawl_item_outcome = await _convert_index_page_crawl_item_to_documents(
+            text_content=text_content,
+            classification_input=classification_input,
+            user_id=user_id,
+            assistant_id=assistant_id,
+            media_item=media_item,
+            namespace_filename=namespace_filename,
+            avatar_name=str(avatar_name),
+            avatar_description=avatar_description,
+            source_details=source_details_for_classifier,
+        )
+        if crawl_item_outcome["documents"] is not None:
+            return crawl_item_outcome["documents"]
+        # The text is the avatar's verbatim words: the ordinary routing below
+        # handles the text, reusing the classification already paid for.
+        verified_situation_response = crawl_item_outcome["situation_response"]
+
+    if verified_situation_response is not None:
+        # The avatar relation outranks the reference gate: a work the avatar
+        # authored is the avatar's own material even when the work reads like
+        # scripture.
+        reference_response: dict = {}
+    else:
+        reference_classifier = ReferenceDocumentClassificationClass()
+        reference_response = await reference_classifier.classify(
+            classification_input
+        )
     is_menu_or_religious_text = bool(
         reference_response.get("is_menu_or_religious_text", False)
     )
@@ -1409,11 +1673,22 @@ async def process_text_to_document(
                 )
         return documents
 
-    situation_classifier = ContentSituationClassificationClass()
-    situation_response = await situation_classifier.classify(classification_input)
+    if verified_situation_response is not None:
+        situation_response = verified_situation_response
+    else:
+        situation_classifier = ContentSituationClassificationClass()
+        situation_response = await situation_classifier.classify(
+            classification_input,
+            avatar_name=avatar_name,
+            avatar_description=avatar_description,
+            source_details=source_details_for_classifier,
+        )
     classified_situation = situation_response.get("classified_situation", "")
     situation_reasoning = situation_response.get("reasoning", "")
     target_name = situation_response.get("target_name")
+    if verified_situation_response is not None:
+        # Verified as the avatar's verbatim words: the avatar is the target.
+        target_name = avatar_name
 
     classification_metadata = {
         "classified_situation": classified_situation,
@@ -1421,6 +1696,7 @@ async def process_text_to_document(
         "reference_classification_reasoning": reference_reasoning,
         "is_menu_or_religious_text": False,
         "target_name": target_name,
+        **source_relation_metadata(situation_response),
     }
 
     if namespace_hint is not None:

@@ -361,8 +361,45 @@ async def test_a_new_afterlife_connection_is_named_afterlife_and_offers_setup_to
     assert initialize["result"]["serverInfo"]["title"] == "Afterlife"
     listing = await _setup_call({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     tool_names = [tool["name"] for tool in listing["result"]["tools"]]
-    assert tool_names[:3] == [TOOL_CREATE_AVATAR, TOOL_LIST_AVATARS, TOOL_CONNECT_AVATAR]
+    assert tool_names[:4] == [
+        "establish_identity",
+        TOOL_CREATE_AVATAR,
+        TOOL_LIST_AVATARS,
+        TOOL_CONNECT_AVATAR,
+    ]
     assert TOOL_MESSAGE_AVATAR in tool_names
+    assert "establish_identity" in initialize["result"]["instructions"]
+
+
+@pytest.mark.asyncio
+async def test_establish_identity_lists_the_avatars_and_the_two_choices():
+    response = await _setup_call(_tool_call("establish_identity"))
+    identity_state = response["result"]["structuredContent"]
+    assert identity_state["identity_established"] is False
+    assert identity_state["existing_avatars"][0]["assistant_id"] == "assistant-1"
+    assert identity_state["choices"] == [TOOL_CREATE_AVATAR, TOOL_CONNECT_AVATAR]
+    bound = await _call(_tool_call("establish_identity"))
+    assert bound["result"]["structuredContent"]["identity_established"] is True
+
+
+@pytest.mark.asyncio
+async def test_the_afterlife_logo_is_the_icon_until_a_reference_image_exists():
+    from src.anubis.utils.avatar_mcp.server import afterlife_icons
+
+    logo_icons = afterlife_icons("https://api.example/afterlife/icon.png")
+    setup = await handle_afterlife_setup_request(
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+        backend=RecordingSetupBackend(),
+        icons=logo_icons,
+    )
+    assert setup["result"]["serverInfo"]["icons"] == logo_icons
+    import dataclasses
+
+    identity = dataclasses.replace(_identity(), fallback_icons=logo_icons)
+    bound = await _call({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, identity=identity)
+    assert bound["result"]["serverInfo"]["icons"] == logo_icons
+    profile = await _call(_tool_call(TOOL_GET_AVATAR_PROFILE), identity=identity)
+    assert profile["result"]["structuredContent"]["has_reference_image"] is False
 
 
 @pytest.mark.asyncio

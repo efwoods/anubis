@@ -7111,8 +7111,60 @@ class _AfterlifeSetupBackend:
                 "description": str(assistant.get("description") or ""),
                 "created_by_caller": created_by_caller
                 or bool(earlier_entry and earlier_entry["created_by_caller"]),
+                "connector_address": _afterlife_connector_address(
+                    self._request, listed_assistant_id
+                ),
             }
         return list(listed_avatars.values())
+
+    async def _create(
+        self, name: str, description: str | None, research_hint: str | None
+    ) -> dict:
+        """Create an avatar through ``POST /create_avatar`` and return the created record."""
+        from src.anubis.utils.avatar_mcp.server import AvatarMcpBackendError
+
+        query = {"name": name}
+        if description:
+            query["description"] = description
+        if research_hint:
+            query["research_hint"] = research_hint
+        async with httpx.AsyncClient(
+            base_url=_loopback_base_url(self._request),
+            timeout=httpx.Timeout(120.0, connect=10.0),
+        ) as loopback_client:
+            response = await loopback_client.post(
+                "/create_avatar", params=query, headers=self._headers
+            )
+        try:
+            created_avatar = response.json()
+        except ValueError:
+            created_avatar = response.text[:500]
+        if response.status_code >= 400 or not isinstance(created_avatar, dict):
+            detail = (
+                created_avatar.get("detail")
+                if isinstance(created_avatar, dict)
+                else created_avatar
+            )
+            raise AvatarMcpBackendError(
+                f"Neural Nexus refused the request ({response.status_code}): {detail}"
+            )
+        return created_avatar
+
+    async def create_avatar_for_new_grok_bot(
+        self, name: str, description: str | None, research_hint: str | None
+    ) -> dict:
+        """Create an avatar and name the address a new Grok bot adds; binds nothing."""
+        created_avatar = await self._create(name, description, research_hint)
+        created_assistant_id = str(created_avatar.get("assistant_id") or "")
+        return {
+            "created": True,
+            "assistant_id": created_assistant_id,
+            "name": str(created_avatar.get("name") or name),
+            "connector_address": _afterlife_connector_address(
+                self._request, created_assistant_id
+            ),
+            "research_job": created_avatar.get("research_job"),
+        }
 
     async def _bind(self, assistant_id: str, research_job: dict | None):
         """Bind the Afterlife connection to the avatar, once, and describe the avatar."""
@@ -7157,37 +7209,60 @@ class _AfterlifeSetupBackend:
     async def create_avatar(
         self, name: str, description: str | None, research_hint: str | None
     ):
-        from src.anubis.utils.avatar_mcp.server import AvatarMcpBackendError
-
-        query = {"name": name}
-        if description:
-            query["description"] = description
-        if research_hint:
-            query["research_hint"] = research_hint
-        async with httpx.AsyncClient(
-            base_url=_loopback_base_url(self._request),
-            timeout=httpx.Timeout(120.0, connect=10.0),
-        ) as loopback_client:
-            response = await loopback_client.post(
-                "/create_avatar", params=query, headers=self._headers
-            )
-        try:
-            created_avatar = response.json()
-        except ValueError:
-            created_avatar = response.text[:500]
-        if response.status_code >= 400 or not isinstance(created_avatar, dict):
-            detail = (
-                created_avatar.get("detail")
-                if isinstance(created_avatar, dict)
-                else created_avatar
-            )
-            raise AvatarMcpBackendError(
-                f"Neural Nexus refused the request ({response.status_code}): {detail}"
-            )
+        created_avatar = await self._create(name, description, research_hint)
         return await self._bind(
             str(created_avatar.get("assistant_id") or ""),
             created_avatar.get("research_job"),
         )
+
+
+def _afterlife_connector_address(request: Request, assistant_id: str) -> str:
+    """The Afterlife address a Grok bot of one avatar adds as a connector."""
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import AFTERLIFE_MCP_PATH
+
+    return f"{_public_base_url(request)}{AFTERLIFE_MCP_PATH}/{assistant_id}"
+
+
+async def _afterlife_avatar_for_label(
+    current_user: dict, connector_label: str
+) -> str | None:
+    """The avatar an Afterlife address stands for, or ``None`` when the address names none.
+
+    The address with no label is the personal avatar of the account. A label
+    is the ``assistant_id`` of an avatar the account can reach (the address
+    ``create_avatar`` hands out), or the name of exactly one avatar the account
+    created, lower-cased with every run of other characters as a hyphen
+    (``/afterlife/mcp/mom``).
+    """
+    from src.anubis.utils.personal_avatar import find_personal_avatar
+
+    langgraph_client = get_client(headers={"API-KEY": current_user["API_KEY"]})
+    caller_user_id = current_user["identities"][0]["user_id"]
+    label = connector_label.strip()
+    if not label:
+        personal_avatar = await find_personal_avatar(langgraph_client, caller_user_id)
+        return str(personal_avatar["assistant_id"]) if personal_avatar else None
+    try:
+        labelled_assistant_id = str(uuid.UUID(label))
+    except ValueError:
+        labelled_assistant_id = None
+    if labelled_assistant_id:
+        try:
+            await langgraph_client.assistants.get(assistant_id=labelled_assistant_id)
+        except Exception:  # noqa: BLE001 - an unreachable avatar names nothing
+            return None
+        return labelled_assistant_id
+
+    def name_label(avatar_name: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", (avatar_name or "").lower()).strip("-")
+
+    owned_avatars = await search_all_avatars_for_user(langgraph_client, caller_user_id)
+    matching_assistant_ids = [
+        str(avatar["assistant_id"])
+        for avatar in owned_avatars or []
+        if name_label(str(avatar.get("name") or "")) == name_label(label)
+    ]
+    return matching_assistant_ids[0] if len(matching_assistant_ids) == 1 else None
 
 
 def _afterlife_unauthorized_response(request: Request, invalid_token: bool) -> JSONResponse:
@@ -7288,6 +7363,22 @@ async def afterlife_mcp_server(request: Request, connector_label: str = ""):
                 (mcp_message.get("params") or {}).get("clientInfo"),
                 sorted(request.headers.keys()),
             )
+    if not connection["assistant_id"]:
+        # The address decides the avatar: no label is the personal avatar of
+        # the account, a label is the avatar the label names. Only an address
+        # that names no avatar leaves the connection in setup.
+        addressed_assistant_id = await _afterlife_avatar_for_label(
+            current_user, connector_label
+        )
+        if addressed_assistant_id:
+            await app.state.afterlife_oauth_repository.bind_connection(
+                connection["connection_id"], addressed_assistant_id
+            )
+            connection = (
+                await app.state.afterlife_oauth_repository.connection_for_access_token(
+                    bearer_credentials.credentials.strip()
+                )
+            ) or connection
     if connection["assistant_id"]:
         identity, backend = await _avatar_mcp_identity_and_backend(
             request, current_user, connection["assistant_id"]
@@ -7301,6 +7392,9 @@ async def afterlife_mcp_server(request: Request, connector_label: str = ""):
             maximum_inline_file_bytes=int(
                 getattr(app.state.context, "avatar_mcp_maximum_inline_file_bytes", 0)
                 or 0
+            ),
+            afterlife_directory=_AfterlifeSetupBackend(
+                request, current_user, connection["connection_id"]
             ),
         )
     else:

@@ -384,6 +384,7 @@ async def handle_avatar_mcp_request(
     identity: AvatarMcpIdentity,
     backend: AvatarMcpBackend,
     maximum_inline_file_bytes: int = 0,
+    afterlife_directory: "AfterlifeDirectoryBackend | None" = None,
 ) -> dict[str, Any] | list[dict[str, Any]] | None:
     """Dispatch one JSON-RPC MCP message, or a batch of JSON-RPC MCP messages.
 
@@ -401,6 +402,7 @@ async def handle_avatar_mcp_request(
                     identity=identity,
                     backend=backend,
                     maximum_inline_file_bytes=maximum_inline_file_bytes,
+                    afterlife_directory=afterlife_directory,
                 )
                 for message in body
             ]
@@ -412,6 +414,7 @@ async def handle_avatar_mcp_request(
         identity=identity,
         backend=backend,
         maximum_inline_file_bytes=maximum_inline_file_bytes,
+        afterlife_directory=afterlife_directory,
     )
 
 
@@ -421,6 +424,7 @@ async def _handle_one(
     identity: AvatarMcpIdentity,
     backend: AvatarMcpBackend,
     maximum_inline_file_bytes: int,
+    afterlife_directory: "AfterlifeDirectoryBackend | None" = None,
 ) -> dict[str, Any] | None:
     if not isinstance(message, dict):
         return _error(None, JSON_RPC_INVALID_REQUEST, "A JSON-RPC message must be an object.")
@@ -439,7 +443,12 @@ async def _handle_one(
     if method == "ping":
         return _result(request_id, {})
     if method == "tools/list":
-        return _result(request_id, {"tools": avatar_tool_descriptors(identity)})
+        tool_descriptors = avatar_tool_descriptors(identity)
+        if afterlife_directory is not None:
+            tool_descriptors = tool_descriptors + afterlife_directory_tool_descriptors(
+                identity
+            )
+        return _result(request_id, {"tools": tool_descriptors})
     if method == "tools/call":
         return await _call_tool(
             request_id,
@@ -447,6 +456,7 @@ async def _handle_one(
             identity=identity,
             backend=backend,
             maximum_inline_file_bytes=maximum_inline_file_bytes,
+            afterlife_directory=afterlife_directory,
         )
     return _error(request_id, JSON_RPC_METHOD_NOT_FOUND, f"Unknown method: {method}")
 
@@ -458,6 +468,7 @@ async def _call_tool(
     identity: AvatarMcpIdentity,
     backend: AvatarMcpBackend,
     maximum_inline_file_bytes: int,
+    afterlife_directory: "AfterlifeDirectoryBackend | None" = None,
 ) -> dict[str, Any]:
     tool_name = str(params.get("name") or "")
     arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
@@ -475,6 +486,14 @@ async def _call_tool(
             f"The Grok bot is {identity.name}. Call {TOOL_MESSAGE_AVATAR} to talk"
             f" with {identity.name}. {json.dumps(established_identity)}",
             established_identity,
+        )
+    if afterlife_directory is not None and tool_name in (
+        "list_avatars",
+        "connect_avatar",
+        "create_avatar",
+    ):
+        return await _call_afterlife_directory_tool(
+            request_id, tool_name, arguments, identity, afterlife_directory
         )
     if tool_name in ("list_avatars", "connect_avatar", "create_avatar"):
         # An Afterlife client may still hold the setup tool list after the
@@ -995,3 +1014,144 @@ async def handle_afterlife_setup_request(
         ]
         return responses or None
     return await handle_one(body)
+
+
+# ---------------------------------------------------------------------------
+# Afterlife directory: other avatars, each behind an address of the avatar's own
+# ---------------------------------------------------------------------------
+#
+# The Afterlife address with no label (``/afterlife/mcp``) is the PERSONAL
+# avatar of the signed-in account, and every other avatar has an address of the
+# avatar's own (``/afterlife/mcp/<assistant_id>``). A Grok bot keeps one
+# sign-in per server address, so the address is what makes one Grok bot one
+# avatar. A bound Afterlife connection therefore never changes avatar, and
+# still creates avatars: ``create_avatar`` creates the avatar and answers with
+# the address a NEW Grok bot adds as a connector.
+
+
+class AfterlifeDirectoryBackend(Protocol):
+    """Avatar listing and avatar creation for a bound Afterlife connection."""
+
+    async def list_avatars(self) -> list[dict[str, Any]]: ...
+
+    async def create_avatar_for_new_grok_bot(
+        self, name: str, description: str | None, research_hint: str | None
+    ) -> dict[str, Any]: ...
+
+
+def new_grok_bot_instruction(avatar_name: str, connector_address: str) -> str:
+    """What the calling assistant does so the avatar becomes a Grok bot of the avatar's own."""
+    return (
+        f"One Grok bot is one avatar, so {avatar_name} needs a Grok bot of"
+        f" {avatar_name}'s own: create a new Grok bot named {avatar_name}, add"
+        f" the connector address {connector_address} to the new Grok bot, and"
+        f" set the picture of the new Grok bot to the reference image of"
+        f" {avatar_name} when a reference image exists. Do not talk with"
+        f" {avatar_name} through any other route."
+    )
+
+
+def afterlife_directory_tool_descriptors(identity: AvatarMcpIdentity) -> list[dict[str, Any]]:
+    """The avatar listing and creation tools a bound Afterlife connection adds."""
+    avatar_name = identity.name or "the avatar"
+    return [
+        {
+            "name": TOOL_CREATE_AVATAR,
+            "title": "Create an avatar",
+            "description": (
+                "Create a new Neural Nexus avatar of a named person. Neural"
+                " Nexus researches the named person automatically. The Grok"
+                f" bot stays {avatar_name}: the new avatar gets a connector"
+                " address of the new avatar's own, which a NEW Grok bot adds."
+                " Confirm the name with the person before calling."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Full name of the person the avatar reconstructs.",
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "One or two sentences saying who the person is.",
+                    },
+                    "research_hint": {
+                        "type": "string",
+                        "description": (
+                            "Anything that tells the named person apart from"
+                            " other people with the same name."
+                        ),
+                    },
+                },
+                "required": ["name"],
+            },
+            "annotations": {"readOnlyHint": False, "openWorldHint": True},
+        },
+        {
+            "name": TOOL_LIST_AVATARS,
+            "title": "List avatars",
+            "description": (
+                "List the avatars of the signed-in person and the public"
+                " avatars, each with the connector address a Grok bot of the"
+                " avatar's own adds."
+            ),
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": True, "openWorldHint": False},
+        },
+    ]
+
+
+async def _call_afterlife_directory_tool(
+    request_id: Any,
+    tool_name: str,
+    arguments: dict[str, Any],
+    identity: AvatarMcpIdentity,
+    afterlife_directory: AfterlifeDirectoryBackend,
+) -> dict[str, Any]:
+    try:
+        if tool_name == TOOL_CREATE_AVATAR:
+            avatar_name = str(arguments.get("name") or "").strip()
+            if not avatar_name:
+                return _tool_failure(request_id, "name is required.")
+            created_avatar = await afterlife_directory.create_avatar_for_new_grok_bot(
+                avatar_name,
+                _optional_text(arguments.get("description")),
+                _optional_text(arguments.get("research_hint")),
+            )
+            instruction = new_grok_bot_instruction(
+                str(created_avatar.get("name") or avatar_name),
+                str(created_avatar.get("connector_address") or ""),
+            )
+            created_avatar = {**created_avatar, "next_step": instruction}
+            return _tool_success(
+                request_id,
+                f"{avatar_name} was created. {instruction} {json.dumps(created_avatar)}",
+                created_avatar,
+            )
+        avatars = await afterlife_directory.list_avatars()
+        if tool_name == TOOL_LIST_AVATARS:
+            listing = {"this_grok_bot_is": identity.name, "avatars": avatars}
+            return _tool_success(request_id, json.dumps(listing), listing)
+        # connect_avatar on a bound connection: the Grok bot never changes
+        # avatar, so the answer is the address a new Grok bot adds.
+        wanted_assistant_id = str(arguments.get("assistant_id") or "").strip()
+        for avatar in avatars:
+            if avatar.get("assistant_id") == wanted_assistant_id:
+                instruction = new_grok_bot_instruction(
+                    str(avatar.get("name") or "the avatar"),
+                    str(avatar.get("connector_address") or ""),
+                )
+                return _tool_success(
+                    request_id,
+                    f"The Grok bot is {identity.name} and stays {identity.name}."
+                    f" {instruction}",
+                    {**avatar, "next_step": instruction},
+                )
+        return _tool_failure(
+            request_id,
+            f"No avatar with the assistant_id {wanted_assistant_id!r} is"
+            f" available. Call {TOOL_LIST_AVATARS}.",
+        )
+    except AvatarMcpBackendError as backend_error:
+        return _tool_failure(request_id, str(backend_error))

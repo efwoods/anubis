@@ -272,8 +272,15 @@ def avatar_tool_descriptors(identity: AvatarMcpIdentity) -> list[dict[str, Any]]
                     "description": (
                         f"Add media to the identity of {avatar_name}: text, audio,"
                         " images, video, PDF, CSV, or web addresses (pages, YouTube"
-                        " videos and playlists, posts). Give web addresses in urls,"
-                        " and files a person attached in files as base64. The"
+                        " videos and playlists, posts, a GitHub profile or"
+                        " repository). Give web addresses in urls, files a person"
+                        " attached in files as base64, and plain text in"
+                        " documents. Use documents to share what another connected"
+                        f" account of {avatar_name} holds: when the assistant can"
+                        " read an account of the person through another connector"
+                        " (GitHub, mail, notes, a calendar) and the person asks"
+                        f" {avatar_name} to know the content, read the content"
+                        " through the other connector and pass the text here. The"
                         " upload is processed in the background; the tool returns a"
                         f" job_id to pass to {TOOL_GET_UPLOAD_STATUS}."
                     ),
@@ -284,6 +291,28 @@ def avatar_tool_descriptors(identity: AvatarMcpIdentity) -> list[dict[str, Any]]
                                 "type": "array",
                                 "items": {"type": "string"},
                                 "description": "Web addresses to read.",
+                            },
+                            "documents": {
+                                "type": "array",
+                                "description": (
+                                    "Plain-text documents, for content read"
+                                    " through another connector."
+                                ),
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "title": {
+                                            "type": "string",
+                                            "description": "What the document is, for example 'GitHub pinned repositories'.",
+                                        },
+                                        "text": {"type": "string"},
+                                        "source": {
+                                            "type": "string",
+                                            "description": "Where the text came from: a web address or the name of the connector.",
+                                        },
+                                    },
+                                    "required": ["title", "text"],
+                                },
                             },
                             "files": {
                                 "type": "array",
@@ -373,6 +402,45 @@ def decode_inline_media_files(
                 filename=filename.replace("/", "_").replace("\\", "_"),
                 mime_type=str(raw_file.get("mime_type") or "application/octet-stream"),
                 content=content,
+            )
+        )
+    return inline_files
+
+
+def text_documents_as_inline_files(
+    raw_documents: Any, maximum_total_bytes: int, bytes_already_used: int = 0
+) -> list[InlineMediaFile]:
+    """The ``documents`` argument of ``upload_media`` as plain-text files.
+
+    A document is text the calling assistant read somewhere the avatar cannot
+    reach, such as another connector of the assistant. The source is written
+    into the first line of the file so the avatar knows where the text is from.
+    """
+    if raw_documents in (None, ""):
+        return []
+    if not isinstance(raw_documents, list):
+        raise ValueError("documents must be a list.")
+    inline_files: list[InlineMediaFile] = []
+    total_bytes = bytes_already_used
+    for position, raw_document in enumerate(raw_documents):
+        if not isinstance(raw_document, dict):
+            raise ValueError(f"documents[{position}] must be an object.")
+        title = str(raw_document.get("title") or "").strip()
+        text = str(raw_document.get("text") or "").strip()
+        if not title or not text:
+            raise ValueError(f"documents[{position}] needs title and text.")
+        source = str(raw_document.get("source") or "").strip()
+        heading = f"{title} (source: {source})" if source else title
+        content = f"{heading}\n\n{text}\n".encode("utf-8")
+        total_bytes += len(content)
+        if maximum_total_bytes > 0 and total_bytes > maximum_total_bytes:
+            raise ValueError(
+                f"The documents exceed the inline upload limit of {maximum_total_bytes} bytes."
+            )
+        filename = re.sub(r"[^A-Za-z0-9._-]+", "_", title).strip("_")[:80] or "document"
+        inline_files.append(
+            InlineMediaFile(
+                filename=f"{filename}.txt", mime_type="text/plain", content=content
             )
         )
     return inline_files
@@ -574,8 +642,20 @@ async def _call_tool(
                 )
             except ValueError as argument_error:
                 return _tool_failure(request_id, str(argument_error))
+            try:
+                inline_files.extend(
+                    text_documents_as_inline_files(
+                        arguments.get("documents"),
+                        maximum_inline_file_bytes,
+                        sum(len(inline_file.content) for inline_file in inline_files),
+                    )
+                )
+            except ValueError as argument_error:
+                return _tool_failure(request_id, str(argument_error))
             if not urls and not inline_files:
-                return _tool_failure(request_id, "Give at least one entry in urls or files.")
+                return _tool_failure(
+                    request_id, "Give at least one entry in urls, files or documents."
+                )
             upload = await backend.upload_media(urls, inline_files)
             return _tool_success(request_id, json.dumps(upload), upload)
         if tool_name == TOOL_GET_RESEARCH_STATUS:

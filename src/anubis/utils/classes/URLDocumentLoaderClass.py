@@ -492,6 +492,30 @@ class URLDocumentLoaderClass:
 
         kind = _classify_url(url)
         try:
+            # A GitHub profile or repository is read through the GitHub API:
+            # the visible text of the page carries the profile README and
+            # little else, so the pinned repositories and the project list
+            # never reached the avatar. An address GitHub does not answer for
+            # falls through to the ordinary page reader below.
+            from src.anubis.utils.classes.github_loader import load_github_document
+
+            github_document = await load_github_document(url)
+            if github_document:
+                return [
+                    {
+                        "type": "text",
+                        "content": github_document,
+                        "metadata": {
+                            "filename": url,
+                            "source": url,
+                            "user_id": user_id,
+                            "assistant_id": assistant_id,
+                            "quotes_per_line": False,
+                            "url_kind": "github",
+                            "raw_html": "",
+                        },
+                    }
+                ]
             if kind == "youtube_playlist":
                 return await self._load_youtube_playlist(
                     url, user_id, assistant_id

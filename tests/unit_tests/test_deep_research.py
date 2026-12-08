@@ -286,7 +286,7 @@ async def test_research_applies_agreed_facts_and_holds_the_contradiction(monkeyp
         "https://b": [_web_fact("I carved the courthouse frieze.", "https://b")],
     }
 
-    async def _extract(sources, *, subject, concurrency, topic=""):
+    async def _extract(sources, *, subject, concurrency, topic="", **keyword_arguments):
         return [fact for source in sources for fact in facts_by_source[source.url]]
 
     monkeypatch.setattr(deep_research, "extract_facts", _extract)
@@ -407,7 +407,7 @@ async def _install_stonemason_research(monkeypatch, store):
         "https://b": [_web_fact("I carved the courthouse frieze.", "https://b")],
     }
 
-    async def _extract(sources, *, subject, concurrency, topic=""):
+    async def _extract(sources, *, subject, concurrency, topic="", **keyword_arguments):
         return [fact for source in sources for fact in facts_by_source[source.url]]
 
     async def _score(query, texts):
@@ -558,7 +558,7 @@ async def test_the_researcher_searches_reflects_and_decides_to_stop(monkeypatch)
 
     monkeypatch.setattr(deep_research, "search_web", _search)
 
-    async def _extract(sources, *, subject, concurrency, topic=""):
+    async def _extract(sources, *, subject, concurrency, topic="", **keyword_arguments):
         return []
 
     monkeypatch.setattr(deep_research, "extract_facts", _extract)
@@ -602,7 +602,7 @@ async def test_the_researcher_searches_again_on_the_gap_it_named(monkeypatch):
 
     monkeypatch.setattr(deep_research, "search_web", _search)
 
-    async def _extract(sources, *, subject, concurrency, topic=""):
+    async def _extract(sources, *, subject, concurrency, topic="", **keyword_arguments):
         return []
 
     monkeypatch.setattr(deep_research, "extract_facts", _extract)
@@ -652,7 +652,7 @@ async def test_the_search_budget_is_enforced_in_code_not_only_in_the_prompt(
 
     monkeypatch.setattr(deep_research, "search_web", _search)
 
-    async def _extract(sources, *, subject, concurrency, topic=""):
+    async def _extract(sources, *, subject, concurrency, topic="", **keyword_arguments):
         return []
 
     monkeypatch.setattr(deep_research, "extract_facts", _extract)
@@ -746,7 +746,7 @@ async def test_a_topic_is_never_dropped_when_the_agent_cannot_run(monkeypatch):
 
     monkeypatch.setattr(deep_research, "write_topic_queries", _queries)
 
-    async def _extract(sources, *, subject, concurrency, topic=""):
+    async def _extract(sources, *, subject, concurrency, topic="", **keyword_arguments):
         return []
 
     monkeypatch.setattr(deep_research, "extract_facts", _extract)
@@ -879,3 +879,416 @@ def test_the_media_graph_skips_generation_below_the_minimum_tier():
     assert emotion_media_tier_allows_generation("pro", "pro")
     # A run with no tier at all (Studio, a script, a test) is not gated.
     assert emotion_media_tier_allows_generation(None, "premium")
+
+
+# ── the era of the subject ──────────────────────────────────────────────────
+
+ARISTOTLE_PAGE = "https://en.wikipedia.org/wiki/Aristotle"
+ONASSIS_PAGE = "https://en.wikipedia.org/wiki/Aristotle_Onassis"
+UNCLEAR_PAGE = "https://quotes.example/aristotle"
+ARISTOTLE_PHRASE = "ancient Greek philosopher of Stagira, 384–322 BC"
+
+
+@pytest.mark.parametrize(
+    "subject_death_year, predates_photography, predates_sound_recording",
+    [
+        (None, False, False),
+        (-322, True, True),
+        (1838, True, True),
+        (1839, False, True),
+        (1876, False, True),
+        (1877, False, False),
+        (1975, False, False),
+    ],
+)
+def test_the_year_of_death_decides_which_media_can_exist(
+    subject_death_year, predates_photography, predates_sound_recording
+):
+    """A living subject or an unknown year of death never rules a medium out."""
+    assert (
+        deep_research.subject_predates_photography(subject_death_year)
+        is predates_photography
+    )
+    assert (
+        deep_research.subject_predates_sound_recording(subject_death_year)
+        is predates_sound_recording
+    )
+    assert deep_research.EARLIEST_PHOTOGRAPH_YEAR == 1839
+    assert deep_research.EARLIEST_SOUND_RECORDING_YEAR == 1877
+
+
+def test_the_brief_carries_the_era_and_the_distinguishing_phrase():
+    """Both anchors are optional, so a brief written before the anchors still loads."""
+    earlier_brief = ResearchBrief(subject_summary="A stonemason.", topics=[])
+    assert earlier_brief.subject_death_year is None
+    assert earlier_brief.disambiguating_phrase == ""
+
+    scoped_brief = ResearchBrief(
+        subject_summary="The philosopher.",
+        topics=[],
+        subject_death_year=-322,
+        disambiguating_phrase=ARISTOTLE_PHRASE,
+    )
+    assert scoped_brief.subject_death_year == -322
+    assert "subject_death_year" in deep_research.SCOPING_SYSTEM_PROMPT
+    assert "disambiguating_phrase" in deep_research.SCOPING_SYSTEM_PROMPT
+
+
+def test_the_scoped_subject_block_names_the_summary_the_phrase_and_the_death_year():
+    subject = deep_research._subject_text(
+        "Aristotle",
+        None,
+        None,
+        subject_summary="The philosopher who taught Alexander.",
+        disambiguating_phrase=ARISTOTLE_PHRASE,
+        subject_death_year=-322,
+    )
+    # write_topic_queries reads the name from the first line.
+    assert subject.splitlines()[0] == "Name: Aristotle"
+    assert "The philosopher who taught Alexander." in subject
+    assert ARISTOTLE_PHRASE in subject
+    assert "322 BC" in subject
+    # Before scoping the subject block holds the name alone.
+    assert deep_research._subject_text("Aristotle", None, None) == "Name: Aristotle"
+
+
+# ── the namesake anchor in fact extraction ──────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_page_about_a_namesake_is_dropped_and_an_unclear_page_is_marked(
+    monkeypatch,
+):
+    """different_subject contributes nothing; uncertain facts carry the marker."""
+    seen_prompts = []
+
+    async def _extract_one(response_format, system_prompt, human_text):
+        seen_prompts.append(system_prompt)
+        if ONASSIS_PAGE in human_text:
+            return deep_research.ExtractedFacts(
+                subject_match="different_subject",
+                facts=[
+                    deep_research.ExtractedFact(
+                        fact="I founded Olympic Airways.", fact_context="Shipping."
+                    )
+                ],
+            )
+        if UNCLEAR_PAGE in human_text:
+            return deep_research.ExtractedFacts(
+                subject_match="uncertain",
+                facts=[
+                    deep_research.ExtractedFact(
+                        fact="I said that hope is a waking dream.",
+                        fact_context="A quotation page.",
+                    )
+                ],
+            )
+        return deep_research.ExtractedFacts(
+            subject_match="same_subject",
+            facts=[
+                deep_research.ExtractedFact(
+                    fact="I was born in Stagira in 384 BC.", fact_context="Early life."
+                )
+            ],
+        )
+
+    monkeypatch.setattr(deep_research, "invoke_structured", _extract_one)
+    subject = deep_research._subject_text(
+        "Aristotle", None, None, disambiguating_phrase=ARISTOTLE_PHRASE
+    )
+    rejected_source_urls: list[str] = []
+    facts = await deep_research.extract_facts(
+        [
+            SearchResult(url=ARISTOTLE_PAGE, title="Aristotle", content="page"),
+            SearchResult(url=ONASSIS_PAGE, title="Aristotle Onassis", content="page"),
+            SearchResult(url=UNCLEAR_PAGE, title="Quotes", content="page"),
+        ],
+        subject=subject,
+        concurrency=2,
+        topic="life",
+        rejected_source_urls=rejected_source_urls,
+    )
+
+    assert rejected_source_urls == [ONASSIS_PAGE]
+    assert {fact["source_url"]: fact["subject_match"] for fact in facts} == {
+        ARISTOTLE_PAGE: "same_subject",
+        UNCLEAR_PAGE: "uncertain",
+    }
+    # The distinguishing phrase reaches the extraction prompt.
+    assert all(ARISTOTLE_PHRASE in prompt for prompt in seen_prompts)
+    assert "subject_match" in deep_research.EXTRACTION_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_subject_present_answer_is_still_read(monkeypatch):
+    """True reads as same_subject and False reads as different_subject."""
+    from types import SimpleNamespace
+
+    assert (
+        deep_research.ExtractedFacts(subject_present=True).subject_match
+        == "same_subject"
+    )
+    assert (
+        deep_research.ExtractedFacts(subject_present=False).subject_match
+        == "different_subject"
+    )
+
+    async def _legacy_extraction(response_format, system_prompt, human_text):
+        return SimpleNamespace(
+            subject_present="https://kept" in human_text,
+            facts=[SimpleNamespace(fact="I sail.", fact_context="Hobbies.")],
+        )
+
+    monkeypatch.setattr(deep_research, "invoke_structured", _legacy_extraction)
+    rejected_source_urls: list[str] = []
+    facts = await deep_research.extract_facts(
+        [
+            SearchResult(url="https://kept", content="page"),
+            SearchResult(url="https://dropped", content="page"),
+        ],
+        subject="Name: A sailor",
+        concurrency=1,
+        rejected_source_urls=rejected_source_urls,
+    )
+    assert [fact["source_url"] for fact in facts] == ["https://kept"]
+    assert facts[0]["subject_match"] == "same_subject"
+    assert rejected_source_urls == ["https://dropped"]
+
+
+# ── which clusters wait for the creator ─────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_verifier_failure_is_never_applied_from_the_first_statement(
+    monkeypatch,
+):
+    """A cluster the verifier could not judge may hold a contradiction."""
+
+    async def _broken_verifier(response_format, system_prompt, human_text):
+        raise RuntimeError("the model timed out")
+
+    monkeypatch.setattr(deep_research, "invoke_structured", _broken_verifier)
+    verified = await verify_cluster(
+        [
+            _web_fact("I was born in 384 BC.", "https://a"),
+            _web_fact("I was born in 385 BC.", "https://b"),
+        ]
+    )
+    assert verified["status"] == "verification_failed"
+    assert verified["supporting_source_urls"] == ["https://a", "https://b"]
+
+    to_apply, to_review = partition_verified_facts([verified])
+    assert to_apply == []
+    assert len(to_review) == 1
+    assert to_review[0]["review_reason"] == "verification_failed"
+    # The creator reads the reason beside the proposed fact.
+    assert "could not finish checking" in to_review[0]["reasoning"]
+    assert "the model timed out" in to_review[0]["reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_a_fact_from_an_unclear_page_waits_and_a_confirmed_page_is_applied():
+    """Single-source same_subject facts are applied; uncertain facts are reviewed."""
+    confirmed = await verify_cluster(
+        [{**_web_fact("I founded the Lyceum.", ARISTOTLE_PAGE), "subject_match": "same_subject"}]
+    )
+    unclear = await verify_cluster(
+        [{**_web_fact("I said hope is a waking dream.", UNCLEAR_PAGE), "subject_match": "uncertain"}]
+    )
+    assert confirmed["status"] == "unverified"
+    assert confirmed["uncertain_subject_source_urls"] == []
+    assert unclear["uncertain_subject_source_urls"] == [UNCLEAR_PAGE]
+
+    to_apply, to_review = partition_verified_facts([confirmed, unclear])
+    assert to_apply == [confirmed]
+    assert [entry["proposed_fact"] for entry in to_review] == [
+        "I said hope is a waking dream."
+    ]
+    assert to_review[0]["review_reason"] == "uncertain_subject"
+    assert UNCLEAR_PAGE in to_review[0]["reasoning"]
+    assert "same name" in to_review[0]["reasoning"]
+
+
+@pytest.mark.asyncio
+async def test_the_review_list_and_the_resolution_accept_the_new_statuses():
+    """A failed verification and an unclear page are listed, sorted, and resolvable."""
+    store = InMemoryStore()
+    namespace = research_proposal_namespace(CREATOR_ID, ASSISTANT_ID)
+    entries = {
+        "unclear": {
+            "status": "unverified",
+            "proposed_fact": "I said hope is a waking dream.",
+            "supporting_source_urls": [UNCLEAR_PAGE],
+            "uncertain_subject_source_urls": [UNCLEAR_PAGE],
+        },
+        "failed": {
+            "status": "verification_failed",
+            "proposed_fact": "I was born in 384 BC.",
+            "supporting_source_urls": ["https://a", "https://b"],
+        },
+        "contradiction": {
+            "status": "inconsistent",
+            "proposed_fact": "I died in Chalcis.",
+            "supporting_source_urls": ["https://a"],
+        },
+    }
+    _, to_review = partition_verified_facts(list(entries.values()))
+    assert len(to_review) == 3
+    for entry in to_review:
+        document = deep_research.build_proposal_document(
+            entry,
+            creator_id=CREATOR_ID,
+            assistant_id=ASSISTANT_ID,
+            subject_name="Aristotle",
+        )
+        await store.aput(
+            namespace,
+            key=document.metadata["fact_id"],
+            value={"document": document.to_json()},
+        )
+
+    proposals = await list_proposals(store, CREATOR_ID, ASSISTANT_ID)
+    assert [proposal["verification_status"] for proposal in proposals] == [
+        "inconsistent",
+        "verification_failed",
+        "unverified",
+    ]
+    assert [proposal["review_reason"] for proposal in proposals] == [
+        "inconsistent",
+        "verification_failed",
+        "uncertain_subject",
+    ]
+
+    # The conversation review panel renders every one of the three.
+    from src.anubis.utils.tools.identity.identity_tools import (
+        _research_proposal_preview,
+    )
+
+    previews = [
+        _research_proposal_preview(index, proposal)
+        for index, proposal in enumerate(proposals)
+    ]
+    assert "could not finish checking" in previews[1]["document_excerpt"]
+    assert "same name" in previews[2]["document_excerpt"]
+
+    result = await resolve_proposals(
+        store,
+        CREATOR_ID,
+        ASSISTANT_ID,
+        [
+            ProposalResolution(fact_id=proposals[1]["fact_id"], action="accept"),
+            ProposalResolution(fact_id=proposals[2]["fact_id"], action="ignore"),
+        ],
+    )
+    assert (result["accepted"], result["ignored"], result["missing"]) == (1, 1, 0)
+    learned = await store.asearch(identity_namespace(CREATOR_ID, ASSISTANT_ID))
+    assert [
+        item.value["document"]["kwargs"]["metadata"]["fact"] for item in learned
+    ] == ["I was born in 384 BC."]
+
+
+# ── one whole run for a subject from antiquity ──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_a_run_for_an_ancient_subject_keeps_the_namesake_out(monkeypatch):
+    """The namesake page is rejected, the unclear fact waits, the era is threaded."""
+    store = InMemoryStore()
+
+    async def _search(query, *, limit, context=None):
+        return [
+            SearchResult(url=ARISTOTLE_PAGE, title="Aristotle", content="a", queries=[query]),
+            SearchResult(url=ONASSIS_PAGE, title="Onassis", content="b", queries=[query]),
+            SearchResult(url=UNCLEAR_PAGE, title="Quotes", content="c", queries=[query]),
+        ]
+
+    async def _brief(subject, existing_facts, *, max_topics):
+        return ResearchBrief(
+            subject_summary="The philosopher who founded the Lyceum.",
+            topics=[ResearchTopic(topic="life", assignment="Find the dates.")],
+            subject_death_year=-322,
+            disambiguating_phrase=ARISTOTLE_PHRASE,
+        )
+
+    async def _queries(subject, topic, queries_already_run, *, max_queries):
+        return ["Aristotle philosopher life"]
+
+    subjects_seen = []
+
+    async def _extract(sources, *, subject, concurrency, topic="", rejected_source_urls=None):
+        subjects_seen.append(subject)
+        rejected_source_urls.append(ONASSIS_PAGE)
+        return [
+            {**_web_fact("I founded the Lyceum.", ARISTOTLE_PAGE), "subject_match": "same_subject"},
+            {**_web_fact("I said hope is a waking dream.", UNCLEAR_PAGE), "subject_match": "uncertain"},
+            # A fact that slipped through from the rejected page under another topic.
+            {**_web_fact("I owned the island of Skorpios.", ONASSIS_PAGE), "subject_match": "same_subject"},
+        ]
+
+    async def _score(query, texts):
+        return [1.0 if text == query else 0.0 for text in texts]
+
+    bootstrap_arguments = {}
+
+    async def _bootstrap(store, context, **keyword_arguments):
+        bootstrap_arguments.update(keyword_arguments)
+        return {"media_urls": []}
+
+    monkeypatch.setattr(deep_research, "search_web", _search)
+    monkeypatch.setattr(deep_research, "build_research_brief", _brief)
+    monkeypatch.setattr(deep_research, "write_topic_queries", _queries)
+    monkeypatch.setattr(deep_research, "extract_facts", _extract)
+    monkeypatch.setattr(deep_research, "compress_topic_research", _no_compression)
+    monkeypatch.setattr(deep_research, "score_similarity", _score)
+    monkeypatch.setattr(
+        "src.anubis.utils.research.asset_bootstrap.run_asset_bootstrap", _bootstrap
+    )
+
+    def _broken_model(*args, **kwargs):
+        raise RuntimeError("no provider in a unit test")
+
+    monkeypatch.setattr("src.anubis.utils.model.init_model", _broken_model)
+
+    events = []
+    summary = await run_deep_research(
+        store,
+        _context(deep_research_max_media_items=24),
+        creator_id=CREATOR_ID,
+        assistant_id=ASSISTANT_ID,
+        subject_name="Aristotle",
+        subject_description=None,
+        research_hint=None,
+        emit=events.append,
+        is_cancelled=lambda: False,
+        bootstrap=object(),
+    )
+
+    # The namesake page is listed as rejected and is gone from the sources.
+    assert summary["rejected_sources"] == [ONASSIS_PAGE]
+    assert ONASSIS_PAGE not in [source["url"] for source in summary["sources"]]
+    assert summary["subject_death_year"] == -322
+    assert summary["disambiguating_phrase"] == ARISTOTLE_PHRASE
+
+    # Fact extraction read the scoped subject, not the bare name.
+    assert ARISTOTLE_PHRASE in subjects_seen[0]
+    assert "322 BC" in subjects_seen[0]
+    assert "The philosopher who founded the Lyceum." in subjects_seen[0]
+
+    # The single-source fact from the confirmed page is applied.
+    learned = await store.asearch(identity_namespace(CREATOR_ID, ASSISTANT_ID))
+    assert [
+        item.value["document"]["kwargs"]["metadata"]["fact"] for item in learned
+    ] == ["I founded the Lyceum."]
+    # The unclear fact waits; the namesake fact is neither applied nor proposed.
+    proposals = await list_proposals(store, CREATOR_ID, ASSISTANT_ID)
+    assert [proposal["fact"] for proposal in proposals] == [
+        "I said hope is a waking dream."
+    ]
+    assert proposals[0]["review_reason"] == "uncertain_subject"
+
+    # The acquisition is given the era and the phrase, and no namesake page.
+    assert bootstrap_arguments["subject_death_year"] == -322
+    assert bootstrap_arguments["disambiguating_phrase"] == ARISTOTLE_PHRASE
+    assert ONASSIS_PAGE not in [source.url for source in bootstrap_arguments["sources"]]
+    # No recording of the subject can exist, so no media is handed over.
+    assert summary["media_source_urls"] == []

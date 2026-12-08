@@ -141,6 +141,16 @@ def _assistant_name(config: Any) -> str:
     )
 
 
+def _assistant_description(config: Any) -> str:
+    return str(
+        (config or {})
+        .get("configurable", {})
+        .get("assistant_ctx", {})
+        .get("description")
+        or ""
+    )
+
+
 async def _collect_voice_clip_from_isolated_audio(
     context: Any,
     config: Any,
@@ -836,6 +846,11 @@ async def process_uploaded_files_and_label_media_type(
                     "playlist_title",
                     "video_title",
                     "url_kind",
+                    # An address found by walking an index page carries the
+                    # index page the address was found on, so the text of the
+                    # address is verified against the avatar before routing.
+                    "discovered_by_index_page_crawl",
+                    "index_page_url",
                 ):
                     playlist_value = file_data.get(playlist_key)
                     if playlist_value is not None:
@@ -1360,7 +1375,23 @@ async def convert_media_list_to_text_document(
                 _emit_media_progress(
                     "item_error", filename=filename, error=error or "unknown"
                 )
+            elif status in ("rejected", "needs_review"):
+                # The text of the item was verified against the avatar and is
+                # not a source for the avatar (or the verification could not
+                # decide). Nothing of the item is indexed; the media job
+                # reports the item with the reason.
+                _emit_media_progress(
+                    "item_rejected" if status == "rejected" else "item_needs_review",
+                    filename=doc.metadata.get("filename", ""),
+                    source_relation_to_avatar=doc.metadata.get(
+                        "source_relation_to_avatar"
+                    ),
+                    reason=doc.metadata.get("reason", ""),
+                )
             else:
+                # Backstop for every conversion path: the raw page markup of a
+                # web page is never written to the store with a document.
+                doc.metadata.pop("raw_html", None)
                 all_documents.append(doc)
 
     _emit_media_progress(
@@ -1904,6 +1935,8 @@ async def process_media_item_task(
                 assistant_id=assistant_id,
                 media_item=media_item,
                 store=store,
+                avatar_name=_assistant_name(config),
+                avatar_description=_assistant_description(config),
             )
             return documents
         elif media_type == "log":
@@ -3504,6 +3537,10 @@ async def _expand_url_media_item(
     parent_reference_media = bool(
         (media_item.get("metadata") or {}).get("reference_media")
     )
+    parent_discovered_by_index_page_crawl = bool(
+        (media_item.get("metadata") or {}).get("discovered_by_index_page_crawl")
+    )
+    parent_index_page_url = (media_item.get("metadata") or {}).get("index_page_url")
 
     loader = URLDocumentLoaderClass()
     if semaphore is not None:
@@ -3548,6 +3585,10 @@ async def _expand_url_media_item(
             child_meta.setdefault("create_reference_media_from_playlist", True)
         if parent_reference_media:
             child_meta.setdefault("reference_media", True)
+        if parent_discovered_by_index_page_crawl:
+            child_meta.setdefault("discovered_by_index_page_crawl", True)
+            if parent_index_page_url:
+                child_meta.setdefault("index_page_url", parent_index_page_url)
         child_ns = child_meta.get("namespace_filename")
         if not child_ns:
             # A keyless child is the single logical content of THIS url item

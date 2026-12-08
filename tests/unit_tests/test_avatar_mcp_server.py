@@ -534,3 +534,73 @@ def test_the_sign_in_page_escapes_the_client_name_and_offers_one_click():
     )
     assert 'value="continue"' in one_click_page
     assert 'type="password"' not in one_click_page
+
+
+# --- Afterlife directory: a bound connection lists and creates other avatars ----
+
+
+class RecordingDirectoryBackend:
+    def __init__(self) -> None:
+        self.created: list[tuple] = []
+
+    async def list_avatars(self):
+        return [
+            {
+                "assistant_id": "assistant-2",
+                "name": "Mom",
+                "connector_address": "https://api.example/afterlife/mcp/assistant-2",
+            }
+        ]
+
+    async def create_avatar_for_new_grok_bot(self, name, description, research_hint):
+        self.created.append((name, description, research_hint))
+        return {
+            "created": True,
+            "assistant_id": "assistant-3",
+            "name": name,
+            "connector_address": "https://api.example/afterlife/mcp/assistant-3",
+        }
+
+
+async def _directory_call(body, directory=None):
+    return await handle_avatar_mcp_request(
+        body,
+        identity=_identity(),
+        backend=RecordingBackend(),
+        afterlife_directory=directory or RecordingDirectoryBackend(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_bound_afterlife_connection_also_lists_and_creates_avatars():
+    listing = await _directory_call({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tool_names = {tool["name"] for tool in listing["result"]["tools"]}
+    assert {TOOL_MESSAGE_AVATAR, TOOL_UPLOAD_MEDIA, TOOL_CREATE_AVATAR, TOOL_LIST_AVATARS} <= tool_names
+    assert TOOL_CONNECT_AVATAR not in tool_names
+
+
+@pytest.mark.asyncio
+async def test_creating_an_avatar_from_a_bound_bot_names_the_address_of_a_new_grok_bot():
+    directory = RecordingDirectoryBackend()
+    response = await _directory_call(
+        _tool_call(TOOL_CREATE_AVATAR, {"name": "Marshall"}), directory
+    )
+    assert directory.created == [("Marshall", None, None)]
+    created = response["result"]["structuredContent"]
+    assert created["connector_address"] == "https://api.example/afterlife/mcp/assistant-3"
+    assert "new Grok bot" in created["next_step"]
+    assert created["connector_address"] in response["result"]["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_connecting_another_avatar_from_a_bound_bot_answers_with_the_address():
+    response = await _directory_call(
+        _tool_call(TOOL_CONNECT_AVATAR, {"assistant_id": "assistant-2"})
+    )
+    assert response["result"]["isError"] is False
+    assert (
+        response["result"]["structuredContent"]["connector_address"]
+        == "https://api.example/afterlife/mcp/assistant-2"
+    )
+    missing = await _directory_call(_tool_call(TOOL_CONNECT_AVATAR, {"assistant_id": "nope"}))
+    assert missing["result"]["isError"] is True

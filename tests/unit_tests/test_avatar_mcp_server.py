@@ -604,3 +604,33 @@ async def test_connecting_another_avatar_from_a_bound_bot_answers_with_the_addre
     )
     missing = await _directory_call(_tool_call(TOOL_CONNECT_AVATAR, {"assistant_id": "nope"}))
     assert missing["result"]["isError"] is True
+
+
+@pytest.mark.asyncio
+async def test_upload_media_takes_text_read_through_another_connector():
+    backend = RecordingBackend()
+    response = await _call(
+        _tool_call(
+            TOOL_UPLOAD_MEDIA,
+            {
+                "documents": [
+                    {
+                        "title": "GitHub pinned repositories",
+                        "text": "CRCNS: motor cortex data.",
+                        "source": "GitHub connector",
+                    }
+                ]
+            },
+        ),
+        backend=backend,
+    )
+    assert response["result"]["isError"] is False
+    urls, files = backend.uploads[0]
+    assert urls == []
+    assert files[0].filename == "GitHub_pinned_repositories.txt"
+    assert files[0].mime_type == "text/plain"
+    assert files[0].content.decode().startswith(
+        "GitHub pinned repositories (source: GitHub connector)\n\nCRCNS"
+    )
+    malformed = await _call(_tool_call(TOOL_UPLOAD_MEDIA, {"documents": [{"title": "x"}]}))
+    assert malformed["result"]["isError"] is True

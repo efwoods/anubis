@@ -11744,6 +11744,23 @@ async def message_avatar(
             },
         )
 
+    # The non-streaming path (the avatar MCP tools and Afterlife post here over
+    # loopback) pins the root run id exactly as ``message_graph_sse`` does, so
+    # the reply is checkpointed with its LangSmith location and the trace
+    # passes the trace tally filter as a message trace.
+    langsmith_run_id = str(uuid4())
+    from src.anubis.utils.trace_tally import allow_message_trace
+
+    allow_message_trace(langsmith_run_id)
+    config = {
+        **config,
+        "run_id": langsmith_run_id,
+        "configurable": {
+            **(config.get("configurable") or {}),
+            LANGSMITH_RUN_ID_CONFIGURABLE_KEY: langsmith_run_id,
+        },
+    }
+
     result = await graph.ainvoke(
         input={"messages": [human_message]},
         config=config,

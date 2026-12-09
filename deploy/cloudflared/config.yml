@@ -1,0 +1,16 @@
+# Cloudflare tunnel configuration for the production EC2 instance.
+# deploy/ec2_bootstrap.sh installs config.yml at /etc/cloudflared/config.yml.
+# The tunnel and the two public host names are the same as in
+# cloudflare/config.yml, so moving production changes no DNS record.
+tunnel: 980ecf10-3835-4226-a164-dc22d13b2dc9
+credentials-file: /etc/cloudflared/980ecf10-3835-4226-a164-dc22d13b2dc9.json
+
+ingress:
+  # Neural Nexus API (Anubis LangGraph API, production container).
+  - hostname: api.neuralnexus.site
+    service: http://localhost:8124
+  # Customer portal server (anubis-customer-portal, published on the EC2 host
+  # as :8200 -> container :8080).
+  - hostname: checkout-api.neuralnexus.site
+    service: http://localhost:8200
+  - service: http_status:404

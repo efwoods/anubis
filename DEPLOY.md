@@ -1,6 +1,6 @@
 # Deploying Anubis to AWS EC2
 
-Written 2026-10-02. Region: `us-east-1` (chosen; change the region and re-read the price lists if the deployment goes elsewhere).
+Sections 1 to 3 were written 2026-10-02 and record the measurements and the options considered; sections 4 onward describe the layout chosen on 2026-12-07. Region: `us-east-1` (chosen; change the region and re-read the price lists if the deployment goes elsewhere).
 
 Costs below exclude data transfer out, burstable-CPU surplus credit charges, and API CPU use under load. Those three values are **not measured**.
 
@@ -76,92 +76,108 @@ Redis holds 1,344,408 B at peak, so a managed cache adds cost without a measured
 
 $105.276 − $11.68 = **$93.596/month**
 
-## 4. Automatic deploy on push to `main`
+## 4. Production layout (decided 2026-12-07)
+
+Option A on a **t3.medium**, with no S3 bucket. One EC2 instance in `us-east-1` runs everything:
+
+| Path on the instance | Compose project | Services | Published on the instance |
+|---|---|---|---|
+| `/opt/anubis` | `anubis` | `langgraph-api-prod`, `postgres`, `redis`, `stripe-provision` | API on 8124, Postgres on 5432 |
+| `/opt/anubis-customer-portal` | `portal-live` | `portal-server` | portal server on 8200 |
+
+- **Public traffic** arrives through the Cloudflare tunnel (`deploy/cloudflared/`): `api.neuralnexus.site → localhost:8124`, `checkout-api.neuralnexus.site → localhost:8200`. The tunnel is outbound, so no public port is open and no DNS record, Stripe webhook address or Vercel setting changed in the move.
+- **Deploys** arrive through AWS Systems Manager Run Command, also outbound.
+- **The security group has one inbound rule:** SSH from one administrator address. With no bucket, `scp` is how `.env` files reach the instance. Remove the rule when no copy is pending.
+- **The portal browser client and the chat frontend stay on Vercel.** Vercel builds both on push to `main`.
+- **The local machine is the test environment:** `postgres16`, `anubis-redis-1`, the dev API on :9600 and the `portal-test` server on :8202. Production no longer runs on the local machine.
+
+Three compose files make up the production stack on the instance; `scripts/deploy.sh` always passes all three:
+
+```bash
+docker compose -f docker-compose-prod.yml -f docker-compose-postgres.yml -f docker-compose-ec2.yml <command>
+```
+
+The production `.env` on the instance differs from the local `.env` in one way: `POSTGRES_URI`, `VECTORSTORE_POSTGRES_URI` and `ASYNC_POSTGRES_STORE_URI` use the host `postgres` where the local `.env` uses `host.docker.internal`. `PORTAL_USAGE_EVENT_URL` keeps `http://host.docker.internal:8200/internal/usage-event`, because the portal server is published on the instance host.
+
+**Memory.** A t3.medium has 4 GiB; the stack idles near 3.2 GiB. `deploy/ec2_bootstrap.sh` creates a 4 GiB swap file. When the production API is killed during a build or a large upload, resize to t3.large: stop the instance, change the instance type, start the instance (about two minutes offline).
+
+**Cost.** About $40 a month: t3.medium on demand (about $30), 80 GiB gp3 (about $6.40), one public IPv4 address (about $3.65). CPU credits are `standard`, so a long build slows down and never adds a charge. A push to `main` costs nothing: GitHub-hosted runners are free on a public repository and Run Command is free.
+
+## 5. Automatic deploy on push to `main`
 
 ### Why not a self-hosted GitHub runner
 
 `efwoods/anubis` is a **public** repository. A self-hosted runner on a public repository can be made to run code from outside contributors on the same machine that holds `.env`.
 
-Instead, a GitHub-hosted job signs in to AWS through OIDC (no stored AWS keys) and uses AWS Systems Manager (SSM) Run Command to execute a deploy script on the instance. No SSH port is open and no image registry is needed. The image is built on the instance, the same way `dockerbuild.sh` builds the image today.
+Instead, a GitHub-hosted job signs in to AWS through OpenID Connect (no stored AWS keys) and uses Run Command to execute a deploy script on the instance. No image registry is needed: the image is built on the instance.
+
+### What a push does
+
+`.github/workflows/deploy-production.yml` (anubis) and the workflow of the same name in `anubis-customer-portal`:
+
+1. `validate` (anubis) checks the syntax of the deploy scripts and that the three compose files still merge. `test` (portal) runs the portal unit tests.
+2. `deploy` assumes the role `anubis-github-deploy` and runs `/opt/anubis/scripts/deploy.sh <commit>` (or `/opt/anubis-customer-portal/scripts/deploy.sh <commit>`) on the instance.
+3. `scripts/deploy.sh` checks out the commit, builds the image while the previous production container is still serving, waits up to ten minutes for a running upload batch, recreates the changed containers, and fails the workflow when the production container is not healthy within five minutes.
+
+The portal workflow runs only when a push touches `src/server/**`, `scripts/deploy.sh` or the workflow file.
+
+To deploy by hand, on the instance: `sudo /opt/anubis/scripts/deploy.sh $(git -C /opt/anubis rev-parse origin/main)`.
 
 ### One-time setup
 
-1. **EC2 instance**
-   - Launch the instance with an IAM instance profile that has `AmazonSSMManagedInstanceCore`.
-   - Install Docker and the Docker Compose plugin.
-   - `git clone https://github.com/efwoods/anubis.git /opt/anubis`
-   - Copy `.env` to `/opt/anubis/.env`, and copy `~/.cache/huggingface` and `~/.cache/nltk_data` to the same paths on the instance.
-   - Run `./dockerbuild.sh` once, then `docker compose -f docker-compose-prod.yml up -d`.
-2. **Database wiring**
-   - Option A: add a `pgvector/pgvector:pg16` Postgres service with a named volume to `docker-compose-prod.yml`, and point `POSTGRES_URI` at the Postgres service. Today prod reaches Postgres through `host.docker.internal:5432`.
-   - Options B and C: point `POSTGRES_URI` (and, for Option B, `REDIS_URI`) at the RDS and ElastiCache endpoints.
-3. **AWS IAM**
-   - Add `token.actions.githubusercontent.com` as an OIDC identity provider.
-   - Create a deploy role whose trust policy accepts only `repo:efwoods/anubis:ref:refs/heads/main`.
-   - Grant the deploy role `ssm:SendCommand` (scoped to the instance and the `AWS-RunShellScript` document) and `ssm:GetCommandInvocation`.
-4. **GitHub repository secrets**
-   - `AWS_DEPLOY_ROLE_ARN`
-   - `EC2_INSTANCE_ID`
+1. **AWS** (AWS CloudShell, `us-east-1`):
+   ```bash
+   curl -fsSLO https://raw.githubusercontent.com/efwoods/anubis/main/deploy/aws_setup.sh
+   ADMINISTRATOR_ADDRESS=<public IPv4 address of the local machine> bash aws_setup.sh
+   ```
+   `deploy/aws_setup.sh` creates the instance role, the security group, the instance, the GitHub OpenID Connect provider and the deploy role, and prints the instance identifier, the deploy role ARN and the public address. The instance runs `deploy/ec2_bootstrap.sh` on first boot (swap file, Docker, both clones, the backup timer, `cloudflared` installed but stopped).
+2. **GitHub secrets**, on both repositories:
+   ```bash
+   for repository in efwoods/anubis efwoods/anubis-customer-portal; do
+       gh secret set EC2_INSTANCE_ID --repo "$repository" --body "<instance identifier>"
+       gh secret set AWS_DEPLOY_ROLE_ARN --repo "$repository" --body "<deploy role ARN>"
+   done
+   ```
 
-### `scripts/deploy.sh` (runs on the instance)
+### Cutover (run from the local machine)
 
-```bash
-#!/usr/bin/env bash
-set -euo pipefail
-target_commit="$1"
-cd /opt/anubis
-previous_commit=$(git rev-parse HEAD)
-git fetch origin main
-git checkout --force "$target_commit"
-if git diff --name-only "$previous_commit" "$target_commit" | grep -qE '^(Dockerfile\.anubis\.base|pyproject\.toml|uv\.lock)$'; then
-    docker build -t anubis-base:latest -f Dockerfile.anubis.base .
-fi
-docker build -t evdev3/anubis-langgraph-api:latest .
-docker compose -f docker-compose-prod.yml up -d --remove-orphans
-```
+`ADDRESS` is the public address printed by `deploy/aws_setup.sh`; `KEY` is `~/.ssh/aws-key-anubis.pem`.
 
-### `.github/workflows/deploy-production.yml`
+1. Wait for the bootstrap: `ssh -i $KEY ubuntu@$ADDRESS 'sudo tail -n 5 /var/log/anubis-bootstrap.log'` ends with `Bootstrap finished.`
+2. Confirm no upload batch is running on the local production API, then stop local production: the `langgraph-api-prod` container and the `portal-live` project.
+3. Dump the local database: `docker exec postgres16 sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=custom' > anubis.dump`
+4. Prepare the production `.env` for the instance: a copy of the local production `.env` with `@host.docker.internal:5432` replaced by `@postgres:5432` in the three Postgres addresses.
+5. Copy to the instance with `scp -i $KEY`, then move into place with `sudo` (mode 600):
+   - the prepared `.env` → `/opt/anubis/.env`
+   - the portal `src/server/.env` → `/opt/anubis-customer-portal/src/server/.env`
+   - `~/.cloudflared/980ecf10-3835-4226-a164-dc22d13b2dc9.json` → `/etc/cloudflared/`
+   - `anubis.dump` → `/home/ubuntu/anubis.dump`
+   - optional, saves a 1.5 GB download on first start: `~/.cache/huggingface` → `/root/.cache/huggingface`
+6. On the instance, start Postgres alone and restore:
+   ```bash
+   cd /opt/anubis
+   sudo docker compose -f docker-compose-prod.yml -f docker-compose-postgres.yml -f docker-compose-ec2.yml up -d postgres
+   sudo docker exec -i postgres16 sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner' < /home/ubuntu/anubis.dump
+   ```
+   Compare the row counts of `thread`, `assistant`, `store`, `checkpoints` and `api_metrics` with the local database, and confirm the extensions `vector`, `ltree` and `btree_gin`.
+7. Run the `deploy-production` workflow once by hand in each repository (`gh workflow run deploy-production --repo <repository>`). The first anubis deploy builds the base image and takes the longest.
+8. Move the tunnel. On the local machine: `sudo systemctl disable --now cloudflared`. On the instance: `sudo systemctl enable --now cloudflared`. Never run both: two connectors on one tunnel split public traffic between the two machines.
+9. Point the local `portal-test` server at the dev API: `NN_API_BASE_URL` in the portal `.env.dev` names port 8124, the local production API that no longer runs; change the port to 9600 and recreate the `portal-test` container.
 
-```yaml
-name: deploy-production
-on:
-  push:
-    branches: [main]
-concurrency:
-  group: deploy-production
-  cancel-in-progress: false
-permissions:
-  id-token: write
-  contents: read
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
-          aws-region: us-east-1
-      - name: Run deploy script on the EC2 instance
-        run: |
-          command_id=$(aws ssm send-command \
-            --instance-ids "${{ secrets.EC2_INSTANCE_ID }}" \
-            --document-name AWS-RunShellScript \
-            --parameters 'commands=["/opt/anubis/scripts/deploy.sh ${{ github.sha }}"],executionTimeout=["3600"]' \
-            --query Command.CommandId --output text)
-          while true; do
-            command_status=$(aws ssm get-command-invocation --command-id "$command_id" \
-              --instance-id "${{ secrets.EC2_INSTANCE_ID }}" --query Status --output text)
-            case "$command_status" in
-              Pending|InProgress|Delayed) sleep 15 ;;
-              Success) exit 0 ;;
-              *) aws ssm get-command-invocation --command-id "$command_id" \
-                   --instance-id "${{ secrets.EC2_INSTANCE_ID }}" --query StandardErrorContent --output text; exit 1 ;;
-            esac
-          done
-```
+**Rollback:** stop `cloudflared` on the instance, enable `cloudflared` on the local machine, start the local production stack. Rows written on the instance after the cutover need a dump back to the local database, so decide early.
 
-## 5. Warnings before enabling auto-deploy
+## 6. Backups
 
-- **Live Stripe writes on every deploy.** Every `docker compose -f docker-compose-prod.yml up` runs `stripe-provision --live`, which writes to the live Stripe account. Re-running `stripe-provision` changes nothing, so the writes are safe, but the writes happen on every deploy.
-- **Downtime.** `dcrp.sh` runs `down` before `up`, so every `dcrp.sh` run takes the API offline. `scripts/deploy.sh` uses `up -d`, which recreates only containers whose image or configuration changed.
-- **Branch.** The integration branch is `test`. Only pushes and merges into `main` trigger a deploy.
+`deploy/anubis-postgres-backup.timer` runs `scripts/backup_postgres.sh` nightly at 08:30 UTC: a `pg_dump` custom-format file in `/var/backups/anubis`, seven days kept. The header of `scripts/backup_postgres.sh` carries the restore command.
+
+**The dump files live on the same volume as the database.** The dump files protect against a bad migration or a deletion, and do not protect against losing the instance or the volume. A daily EBS snapshot policy (Amazon Data Lifecycle Manager) closes the gap for well under $1 a month and is not set up.
+
+The instance has termination protection (`--disable-api-termination`), because terminating the instance deletes the volume.
+
+## 7. Warnings
+
+- **Live Stripe writes on every deploy.** Every production `up` runs `stripe-provision --live`, which writes to the live Stripe account. Re-running `stripe-provision` changes nothing, so the writes are safe, but the writes happen on every deploy.
+- **Downtime.** Each deploy that changes the image recreates the production container: requests are refused from the recreate until the healthcheck passes. `dcrp.sh` runs `down` before `up` and is not used on the instance.
+- **Upload batches.** Media jobs live in memory. `scripts/deploy.sh` waits up to ten minutes for a running upload batch and then deploys anyway.
+- **Branch.** The integration branch is `test`. Only a push to `main` triggers a deploy.
+- **One instance.** No failover; see Backups.

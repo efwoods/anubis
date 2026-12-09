@@ -1,0 +1,8 @@
+[Unit]
+Description=Dump the production Postgres database to /var/backups/anubis
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/anubis/scripts/backup_postgres.sh

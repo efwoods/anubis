@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly dump of the production Postgres database
+
+[Timer]
+# 08:30 UTC is 03:30 US Eastern in winter and 04:30 in summer.
+OnCalendar=*-*-* 08:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

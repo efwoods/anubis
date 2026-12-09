@@ -9,7 +9,7 @@ Approved by Evan on 2026-12-07. The operating reference is `DEPLOY.md`; deployme
 | 0.1 GitHub Actions billing lock | Done. The re-run of `deploy-production` received a runner and failed only at the AWS sign-in, as expected before the secrets exist. |
 | 0.2 Stale Actions variables | Done. All 12 deleted. `HUGGINGFACE_TOKEN` and `LANGSMITH_API_KEY` differ from the keys in use. **`LLAMA_API_KEY` is the key still in `.env`: Evan rotates `LLAMA_API_KEY`.** |
 | 1. `anubis` repository changes | Done on `f-anubis` and `test` (commit 6237134). Not yet on `main`. |
-| 2. `anubis-customer-portal` repository changes | Pending. |
+| 2. `anubis-customer-portal` repository changes | Done on the local `main` (commit 2624873; 20 portal tests pass). Not pushed. |
 | 3. AWS setup | Pending (Evan). Needs step 1 on `main`, because `deploy/aws_setup.sh` and the instance user data read from `main`. |
 | 4. Cutover | Pending. |
 

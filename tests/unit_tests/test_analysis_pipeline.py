@@ -100,12 +100,15 @@ async def test_latent_feature_analysis_empty_text_returns_empty(stub_init_model)
 
 
 @pytest.mark.asyncio
-async def test_analyze_documents_returns_only_new_docs(stub_init_model):
+async def test_analyze_documents_returns_only_new_docs(stub_init_model, monkeypatch):
     """analyze_documents contributes only its own new analysis docs.
 
     It must NOT re-read/return the existing buffer — the append reducer merges
     them, and re-reading would risk re-queuing already-processed docs.
     """
+    # The analyze_documents branch is off by default; the test switches the
+    # analyze_documents branch on to exercise the fan-out.
+    monkeypatch.setenv("ENABLE_DOCUMENT_ANALYSIS", "TRUE")
     source = Document(
         page_content="I worked hard and it paid off.",
         metadata={
@@ -628,3 +631,26 @@ async def test_reindex_same_namespace_replaces_prior_version():
     keys = store.keys()
     assert (old_ns, "old1") not in keys  # prior version replaced
     assert (old_ns, "new1") in keys
+
+
+@pytest.mark.asyncio
+async def test_analyze_documents_is_skipped_by_default(monkeypatch):
+    """With no ENABLE_DOCUMENT_ANALYSIS set, an upload spends no analysis call."""
+    monkeypatch.delenv("ENABLE_DOCUMENT_ANALYSIS", raising=False)
+    from src.subgraphs.process_media_graph.utils.nodes import analyze_documents
+
+    queue_key = "documents_to_be_analyzed_for_context_storage_and_prompt_injection_of_assistant"
+    result = await analyze_documents(
+        {
+            queue_key: [
+                Document(
+                    page_content="I worked hard.",
+                    metadata={"analysis_acceptable": True},
+                )
+            ]
+        },
+        None,
+        None,
+        None,
+    )
+    assert result == {queue_key: "delete"}

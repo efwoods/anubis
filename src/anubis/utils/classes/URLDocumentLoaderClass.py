@@ -570,6 +570,20 @@ class URLDocumentLoaderClass:
         URL serves one; an empty list means the URL serves no media and the
         existing ``_load_article`` reader handles the page exactly as before.
         """
+        # A plain-text file is the work itself: one guarded fetch, no markup to
+        # keep, and the header and footer an archive wraps around the work are
+        # lifted into metadata instead of being stored as the words of the
+        # author of the work.
+        if urlparse(url).path.lower().endswith(".txt"):
+            plain_text_item = await self._load_plain_text_file(
+                url,
+                user_id,
+                assistant_id,
+                url_kind=url_kind,
+            )
+            if plain_text_item is not None:
+                return [plain_text_item]
+
         remote_media_items = await self._load_remote_media(
             url, user_id, assistant_id, url_kind=url_kind
         )
@@ -815,6 +829,68 @@ class URLDocumentLoaderClass:
                 },
             }
         ]
+
+    async def _load_plain_text_file(
+        self,
+        url: str,
+        user_id: Optional[str],
+        assistant_id: Optional[str],
+        *,
+        url_kind: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch a ``.txt`` address once and return one text media item.
+
+        Returns ``None`` when the address does not answer 200 with a text
+        content type, so the caller falls back to the ordinary page reader. The
+        host of every redirect is checked before the redirect is followed.
+        """
+        import httpx
+
+        from src.anubis.utils.net.url_safety import (
+            UnsafeUrlError,
+            get_with_public_host_guard,
+        )
+        from src.anubis.utils.web_crawl.text_archives import read_archived_work
+
+        try:
+            async with httpx.AsyncClient(
+                follow_redirects=False, timeout=60.0
+            ) as client:
+                response = await get_with_public_host_guard(
+                    client,
+                    url,
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; text-reader)"},
+                )
+        except (UnsafeUrlError, httpx.HTTPError) as fetch_error:
+            logger.warning("Plain-text fetch failed for %s: %s", url, fetch_error)
+            return None
+        content_type = (
+            (response.headers.get("content-type") or "").split(";")[0].strip().lower()
+        )
+        if response.status_code != 200 or not content_type.startswith("text/plain"):
+            logger.info(
+                "Plain-text address %s answered %s (%s); using the page reader",
+                url,
+                response.status_code,
+                content_type,
+            )
+            return None
+        archived_work = read_archived_work(url, response.text)
+        if not archived_work.body:
+            return None
+        return {
+            "type": "text",
+            "content": archived_work.body,
+            "metadata": {
+                "filename": url,
+                "source": url,
+                "user_id": user_id,
+                "assistant_id": assistant_id,
+                "quotes_per_line": False,
+                "url_kind": url_kind,
+                **archived_work.metadata(),
+            },
+        }
 
     async def _load_linktree(
         self,

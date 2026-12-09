@@ -72,6 +72,7 @@ def _verdict(**overrides) -> PortraitVerdict:
         face_clearly_visible=True,
         obstructed=False,
         is_photograph=True,
+        depiction_kind="photograph_of_person",
         moderation_risk="low",
         confidence=0.9,
         reasoning="A clear head-and-shoulders photograph.",
@@ -531,3 +532,304 @@ async def _convert_to_media_list(entries: list[dict]) -> dict:
         {"configurable": {"user_id": CREATOR_ID, "assistant_id": ASSISTANT_ID}},
         InMemoryStore(),
     )
+
+
+""" A subject who died before photography and before sound recording """
+
+
+ARISTOTLE_PHRASE = "ancient Greek philosopher of Stagira, 384–322 BC"
+
+
+@pytest.mark.parametrize(
+    "depiction_kind, accepted_for_an_ancient_subject",
+    [
+        ("sculpture", True),
+        ("painting", True),
+        ("drawing_or_engraving", True),
+        ("photograph_of_person", False),
+        ("generated_or_rendered", False),
+        ("other", False),
+    ],
+)
+def test_only_a_historical_depiction_can_show_a_subject_who_predates_photography(
+    depiction_kind, accepted_for_an_ancient_subject
+):
+    """A photograph of a person offered for such a subject shows a namesake."""
+    # A depiction that is not a photograph of a living human being.
+    is_photograph = depiction_kind == "photograph_of_person"
+    verdict = _verdict(depiction_kind=depiction_kind, is_photograph=is_photograph)
+    assert (
+        portrait_verdict_accepts(
+            verdict, minimum_confidence=0.7, subject_predates_photography=True
+        )
+        is accepted_for_an_ancient_subject
+    )
+
+
+@pytest.mark.parametrize(
+    "depiction_kind", ["sculpture", "painting", "drawing_or_engraving", "other"]
+)
+def test_a_modern_subject_is_judged_exactly_as_before(depiction_kind):
+    """Without the era flag the photograph bar alone decides, as before."""
+    assert (
+        portrait_verdict_accepts(
+            _verdict(depiction_kind=depiction_kind, is_photograph=False),
+            minimum_confidence=0.7,
+        )
+        is False
+    )
+    # The depiction kind is not a bar for a subject a photograph can show.
+    assert (
+        portrait_verdict_accepts(
+            _verdict(depiction_kind=depiction_kind, is_photograph=True),
+            minimum_confidence=0.7,
+            subject_predates_photography=False,
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "failing_field",
+    [
+        {"depicts_named_subject": False},
+        {"single_person": False},
+        {"face_clearly_visible": False},
+        {"obstructed": True},
+        {"moderation_risk": "high"},
+        {"confidence": 0.4},
+    ],
+)
+def test_a_bust_still_has_to_clear_every_other_bar(failing_field):
+    verdict = _verdict(
+        depiction_kind="sculpture", is_photograph=False, **failing_field
+    )
+    assert (
+        portrait_verdict_accepts(
+            verdict, minimum_confidence=0.7, subject_predates_photography=True
+        )
+        is False
+    )
+
+
+def test_an_ancient_subject_is_searched_for_as_a_bust_and_a_painting():
+    assert asset_bootstrap.portrait_search_queries(
+        "Aristotle",
+        subject_predates_photography=True,
+        disambiguating_phrase=ARISTOTLE_PHRASE,
+    ) == [
+        f"Aristotle {ARISTOTLE_PHRASE} bust",
+        f"Aristotle {ARISTOTLE_PHRASE} portrait painting",
+    ]
+    # A subject a photograph can show keeps the photograph queries.
+    assert asset_bootstrap.portrait_search_queries(SUBJECT_NAME) == [
+        f"{SUBJECT_NAME} portrait photo",
+        f"{SUBJECT_NAME} headshot photo",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_image_search_runs_the_bust_and_painting_queries(monkeypatch):
+    searched = []
+
+    async def _search_images(query, *, limit, context=None):
+        searched.append(query)
+        return []
+
+    monkeypatch.setattr(asset_bootstrap, "search_images", _search_images)
+    await asset_bootstrap.search_portrait_candidates(
+        "Aristotle",
+        context=_context(),
+        limit=4,
+        subject_predates_photography=True,
+        disambiguating_phrase=ARISTOTLE_PHRASE,
+    )
+    assert searched == [
+        f"Aristotle {ARISTOTLE_PHRASE} bust",
+        f"Aristotle {ARISTOTLE_PHRASE} portrait painting",
+    ]
+
+
+def test_the_vetting_text_reports_the_era_and_where_the_picture_was_found():
+    from src.anubis.utils.prompts.system_prompts import (
+        BOOTSTRAP_PORTRAIT_VETTING_PROMPT,
+    )
+
+    text = asset_bootstrap.portrait_vetting_text(
+        subject_name="Aristotle",
+        subject_summary="The philosopher.",
+        subject_predates_photography=True,
+        disambiguating_phrase=ARISTOTLE_PHRASE,
+        subject_death_year=-322,
+        candidate=ImageCandidate(
+            url="https://upload.wikimedia.org/Aristotle_Altemps.jpg",
+            description="Roman copy of a bust by Lysippos",
+            origin="wikipedia",
+            source_url="https://en.wikipedia.org/wiki/Aristotle",
+        ),
+    )
+    assert "Subject predates photography: yes" in text
+    assert "322 BC" in text
+    assert ARISTOTLE_PHRASE in text
+    assert "https://en.wikipedia.org/wiki/Aristotle" in text
+    assert "Roman copy of a bust by Lysippos" in text
+    assert "wikipedia" in text
+
+    modern_text = asset_bootstrap.portrait_vetting_text(
+        subject_name=SUBJECT_NAME, subject_summary=""
+    )
+    assert "Subject predates photography: no" in modern_text
+    # The vision model is asked for the depiction kind and told about the era line.
+    assert "depiction_kind" in BOOTSTRAP_PORTRAIT_VETTING_PROMPT
+    assert "Subject predates photography" in BOOTSTRAP_PORTRAIT_VETTING_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_a_namesake_photograph_is_passed_over_for_the_bust(monkeypatch):
+    """The photograph is vetted first and rejected; the bust becomes the portrait."""
+    store = InMemoryStore()
+    vetting_arguments = []
+    verdicts = iter(
+        [
+            _verdict(depiction_kind="photograph_of_person"),
+            _verdict(depiction_kind="sculpture", is_photograph=False),
+        ]
+    )
+
+    async def _vet(image_data_uri, **keyword_arguments):
+        vetting_arguments.append(keyword_arguments)
+        return next(verdicts)
+
+    search_arguments = {}
+
+    async def _search(subject_name, **keyword_arguments):
+        search_arguments.update(keyword_arguments)
+        return []
+
+    monkeypatch.setattr(asset_bootstrap, "vet_portrait_candidate", _vet)
+    monkeypatch.setattr(asset_bootstrap, "search_portrait_candidates", _search)
+    gateway = _gateway()
+    sources = [
+        SearchResult(
+            url="https://a.example/",
+            queries=["q"],
+            images=[
+                ImageCandidate(url="https://cdn.example/onassis.jpg", origin="og:image"),
+                ImageCandidate(url="https://cdn.example/bust.jpg", origin="og:image"),
+            ],
+        )
+    ]
+    result = await acquire_portrait(
+        store,
+        _context(),
+        creator_id=CREATOR_ID,
+        assistant_id=ASSISTANT_ID,
+        subject_name="Aristotle",
+        subject_summary="The philosopher.",
+        sources=sources,
+        gateway=gateway,
+        emit=lambda payload: None,
+        is_cancelled=lambda: False,
+        subject_predates_photography=True,
+        disambiguating_phrase=ARISTOTLE_PHRASE,
+        subject_death_year=-322,
+    )
+    assert result["acquired"] is True
+    assert result["source_url"] == "https://cdn.example/bust.jpg"
+    assert result["depiction_kind"] == "sculpture"
+    assert gateway.calls["image_jobs"] == ["https://cdn.example/bust.jpg"]
+    # The vision model is told about the era and is handed the candidate.
+    assert vetting_arguments[0]["subject_predates_photography"] is True
+    assert vetting_arguments[0]["disambiguating_phrase"] == ARISTOTLE_PHRASE
+    assert vetting_arguments[0]["candidate"].url == "https://cdn.example/onassis.jpg"
+    assert search_arguments["subject_predates_photography"] is True
+    assert search_arguments["disambiguating_phrase"] == ARISTOTLE_PHRASE
+
+
+@pytest.mark.asyncio
+async def test_the_voice_search_is_skipped_for_a_subject_who_predates_recording(
+    monkeypatch,
+):
+    """No recording can exist, so nothing is searched and the reason is recorded."""
+    store = InMemoryStore()
+    portrait_arguments = {}
+
+    async def _portrait(store, context, **keyword_arguments):
+        portrait_arguments.update(keyword_arguments)
+        return {"acquired": False, "reason": "No pictures could be found."}
+
+    async def _voice(*args, **kwargs):
+        raise AssertionError("the voice search must not run for this subject")
+
+    monkeypatch.setattr(asset_bootstrap, "acquire_portrait", _portrait)
+    monkeypatch.setattr(asset_bootstrap, "acquire_voice", _voice)
+    events = []
+    outcome = await asset_bootstrap.run_asset_bootstrap(
+        store,
+        _context(),
+        creator_id=CREATOR_ID,
+        assistant_id=ASSISTANT_ID,
+        subject_name="Aristotle",
+        subject_summary="The philosopher.",
+        sources=[],
+        gateway=_gateway(),
+        emit=events.append,
+        is_cancelled=lambda: False,
+        subject_death_year=-322,
+        disambiguating_phrase=ARISTOTLE_PHRASE,
+    )
+
+    assert outcome["voice"]["acquired"] is False
+    assert outcome["voice"]["skipped"] == "subject_predates_sound_recording"
+    assert "322 BC" in outcome["voice"]["reason"]
+    assert "Aristotle" in outcome["voice"]["reason"]
+    skipped_events = [event for event in events if event["stage"] == "voice_skipped"]
+    assert len(skipped_events) == 1
+    assert skipped_events[0]["type"] == "research_progress"
+    assert skipped_events[0]["reason"] == outcome["voice"]["reason"]
+    assert events[-1]["stage"] == "bootstrap_done"
+    assert events[-1]["voice_skipped"] == "subject_predates_sound_recording"
+    # The portrait half is told that only a historical depiction qualifies.
+    assert portrait_arguments["subject_predates_photography"] is True
+    assert portrait_arguments["disambiguating_phrase"] == ARISTOTLE_PHRASE
+    # The skip is persisted for the settings screen.
+    recorded = await asset_bootstrap.read_bootstrap_outcome(
+        store, creator_id=CREATOR_ID, assistant_id=ASSISTANT_ID
+    )
+    assert recorded["voice"]["skipped"] == "subject_predates_sound_recording"
+
+
+@pytest.mark.asyncio
+async def test_the_voice_search_still_runs_for_a_subject_of_the_recording_age(
+    monkeypatch,
+):
+    store = InMemoryStore()
+    voice_ran = []
+
+    async def _portrait(store, context, **keyword_arguments):
+        assert keyword_arguments["subject_predates_photography"] is False
+        return {"acquired": False, "reason": "No pictures could be found."}
+
+    async def _voice(store, context, **keyword_arguments):
+        voice_ran.append(True)
+        return {"acquired": False, "reason": "No recording could be confirmed."}
+
+    monkeypatch.setattr(asset_bootstrap, "acquire_portrait", _portrait)
+    monkeypatch.setattr(asset_bootstrap, "acquire_voice", _voice)
+    events = []
+    outcome = await asset_bootstrap.run_asset_bootstrap(
+        store,
+        _context(),
+        creator_id=CREATOR_ID,
+        assistant_id=ASSISTANT_ID,
+        subject_name=SUBJECT_NAME,
+        subject_summary="",
+        sources=[],
+        gateway=_gateway(),
+        emit=events.append,
+        is_cancelled=lambda: False,
+        subject_death_year=1975,
+    )
+    assert voice_ran == [True]
+    assert "skipped" not in outcome["voice"]
+    assert not [event for event in events if event["stage"] == "voice_skipped"]

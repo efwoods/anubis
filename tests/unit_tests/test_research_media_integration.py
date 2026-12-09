@@ -14,11 +14,18 @@ from __future__ import annotations
 
 import pytest
 
-from src.anubis.utils.research.deep_research import verified_source_urls
+from src.anubis.utils.research.deep_research import (
+    is_media_source_address,
+    verified_source_urls,
+)
 from src.anubis.utils.tools.identity.identity_tools import (
     _research_proposal_preview,
     review_researched_facts,
 )
+
+VIDEO_A = "https://www.youtube.com/watch?v=aaaaaaaaaaa"
+VIDEO_B = "https://www.youtube.com/watch?v=bbbbbbbbbbb"
+VIDEO_C = "https://www.youtube.com/watch?v=ccccccccccc"
 
 
 def _fact(*urls: str) -> dict:
@@ -31,32 +38,71 @@ def _fact(*urls: str) -> dict:
 def test_only_sources_behind_verified_facts_are_sent():
     assert verified_source_urls([], limit=10) == []
     assert verified_source_urls([_fact()], limit=10) == []
-    assert verified_source_urls([_fact("https://a")], limit=10) == ["https://a"]
+    assert verified_source_urls([_fact(VIDEO_A)], limit=10) == [VIDEO_A]
 
 
 def test_the_most_corroborating_sources_survive_the_cap():
     facts = [
-        _fact("https://a", "https://b"),
-        _fact("https://b"),
-        _fact("https://b", "https://c"),
+        _fact(VIDEO_A, VIDEO_B),
+        _fact(VIDEO_B),
+        _fact(VIDEO_B, VIDEO_C),
     ]
     # b supported three facts, c one, a one; ties break by url so the order is stable.
-    assert verified_source_urls(facts, limit=3) == [
-        "https://b",
-        "https://a",
-        "https://c",
-    ]
-    assert verified_source_urls(facts, limit=1) == ["https://b"]
+    assert verified_source_urls(facts, limit=3) == [VIDEO_B, VIDEO_A, VIDEO_C]
+    assert verified_source_urls(facts, limit=1) == [VIDEO_B]
 
 
 def test_a_zero_cap_switches_the_media_hand_off_off():
-    assert verified_source_urls([_fact("https://a")], limit=0) == []
-    assert verified_source_urls([_fact("https://a")], limit=-1) == []
+    assert verified_source_urls([_fact(VIDEO_A)], limit=0) == []
+    assert verified_source_urls([_fact(VIDEO_A)], limit=-1) == []
 
 
 def test_blank_and_repeated_urls_are_not_sent_twice():
-    facts = [_fact("https://a", "", "  "), _fact("https://a")]
-    assert verified_source_urls(facts, limit=10) == ["https://a"]
+    facts = [_fact(VIDEO_A, "", "  "), _fact(VIDEO_A)]
+    assert verified_source_urls(facts, limit=10) == [VIDEO_A]
+
+
+def test_article_pages_are_not_sent_back_through_the_media_pipeline():
+    """Research already read the encyclopedia page; only media is handed over."""
+    facts = [
+        _fact(
+            "https://en.wikipedia.org/wiki/Ada_Lovelace",
+            "https://www.britannica.com/biography/Ada-Lovelace",
+            VIDEO_A,
+            "https://example.com/lectures/analytical-engine.pdf",
+            "https://example.com/audio/interview.MP3?download=1",
+        )
+    ]
+    assert verified_source_urls(facts, limit=10) == [
+        "https://example.com/audio/interview.MP3?download=1",
+        "https://example.com/lectures/analytical-engine.pdf",
+        VIDEO_A,
+    ]
+    assert is_media_source_address("https://en.wikipedia.org/wiki/Ada_Lovelace") is False
+    assert is_media_source_address(VIDEO_A) is True
+
+
+def test_the_cap_counts_media_addresses_and_not_article_pages():
+    """An article page with more support must not use up the cap."""
+    facts = [
+        _fact("https://en.wikipedia.org/wiki/Ada_Lovelace", VIDEO_A),
+        _fact("https://en.wikipedia.org/wiki/Ada_Lovelace"),
+    ]
+    assert verified_source_urls(facts, limit=1) == [VIDEO_A]
+
+
+def test_nothing_is_handed_over_for_a_subject_who_predates_sound_recording():
+    """No recording of the subject exists, so every media address is of other people."""
+    facts = [_fact(VIDEO_A, "https://example.com/lectures/ethics.pdf")]
+    assert (
+        verified_source_urls(
+            facts, limit=10, subject_predates_sound_recording=True
+        )
+        == []
+    )
+    assert verified_source_urls(
+        facts, limit=10, subject_predates_sound_recording=False
+    ) == ["https://example.com/lectures/ethics.pdf", VIDEO_A]
 
 
 def test_the_cap_has_a_configured_default():
@@ -162,7 +208,7 @@ async def test_a_recording_the_acquisition_took_is_not_transcribed_twice(monkeyp
     monkeypatch.setattr(
         deep_research,
         "verified_source_urls",
-        lambda to_apply, limit: [chosen_video, other_page],
+        lambda to_apply, **keyword_arguments: [chosen_video, other_page],
     )
     monkeypatch.setattr(
         "src.anubis.utils.research.asset_bootstrap.run_asset_bootstrap", _bootstrap

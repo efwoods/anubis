@@ -22,13 +22,24 @@ verified first-person facts rather than a prose report:
    alongside them — so every cluster is judged across sources: ``consistent``
    when two or more sources agree, ``inconsistent`` when sources (or a source
    and a fact the avatar already holds) contradict each other, ``unverified``
-   when only one source states the claim.
+   when only one source states the claim, ``verification_failed`` when the
+   verifier could not be asked.
 4. **Apply.** Facts the sources do not contradict are written into the
    avatar's identity immediately and appear in what the avatar has learned.
-   Only the inconsistent clusters are held back as proposals for the creator
-   to accept, edit, or ignore (``list_proposals`` / ``resolve_proposals``),
-   because those are the ones where a person has to decide which version is
-   true.
+   Three kinds of cluster are held back as proposals for the creator to
+   accept, edit, or ignore (``list_proposals`` / ``resolve_proposals``): the
+   inconsistent clusters, the clusters the verifier could not judge, and the
+   clusters holding a fact from a page that could not be confirmed to be about
+   the subject. A person has to decide each of the three kinds.
+
+**The era and the namesake anchor.** The scoping step also reports the year the
+subject died and a short phrase that tells the subject apart from namesakes.
+Both travel in the subject block every later prompt reads, so a page about a
+different bearer of the same name is judged ``different_subject`` and dropped
+(the run summary lists the dropped addresses under ``rejected_sources``). The
+year of death decides what kind of media can exist at all: a subject who died
+before ``EARLIEST_PHOTOGRAPH_YEAR`` has no photograph, and a subject who died
+before ``EARLIEST_SOUND_RECORDING_YEAR`` has no recording.
 """
 
 from __future__ import annotations
@@ -41,7 +52,7 @@ from typing import Any, Callable, Literal
 
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from src.anubis.utils.research.web_search import (
     SearchResult,
@@ -53,7 +64,53 @@ logger = logging.getLogger(__name__)
 
 RESEARCH_PROPOSAL_KIND = "research_proposal"
 PROPOSAL_STATUS_PENDING = "pending"
-VERIFICATION_STATUSES = ("consistent", "inconsistent", "unverified")
+VERIFICATION_STATUS_FAILED = "verification_failed"
+VERIFICATION_STATUSES = (
+    "consistent",
+    "inconsistent",
+    "unverified",
+    VERIFICATION_STATUS_FAILED,
+)
+
+# The first surviving photograph of a person (Louis Daguerre, 1839) and the
+# first machine that recorded and replayed sound (Thomas Edison's phonograph,
+# 1877). A subject who died before the photograph year cannot appear in any
+# photograph, and a subject who died before the sound recording year cannot be
+# heard in any recording.
+EARLIEST_PHOTOGRAPH_YEAR = 1839
+EARLIEST_SOUND_RECORDING_YEAR = 1877
+
+# How the fact extractor judged one page against the scoped subject.
+SUBJECT_MATCH_SAME = "same_subject"
+SUBJECT_MATCH_DIFFERENT = "different_subject"
+SUBJECT_MATCH_UNCERTAIN = "uncertain"
+
+# Why a verified cluster is held for the creator instead of being applied.
+REVIEW_REASON_INCONSISTENT = "inconsistent"
+REVIEW_REASON_VERIFICATION_FAILED = "verification_failed"
+REVIEW_REASON_UNCERTAIN_SUBJECT = "uncertain_subject"
+
+# The address endings that mark a media file rather than an article page.
+_MEDIA_FILE_EXTENSIONS = (
+    ".mp3",
+    ".wav",
+    ".m4a",
+    ".aac",
+    ".flac",
+    ".ogg",
+    ".oga",
+    ".opus",
+    ".wma",
+    ".mp4",
+    ".m4v",
+    ".mov",
+    ".webm",
+    ".mkv",
+    ".avi",
+    ".mpeg",
+    ".mpg",
+    ".pdf",
+)
 
 # The identity metadata mark that says a fact came from deep research. The
 # ``/avatar_identity_facts`` endpoint reads this mark to group researched facts
@@ -131,6 +188,14 @@ class ResearchBrief(BaseModel):
     topics: list[ResearchTopic] = Field(
         description="Two to six research topics that together cover the subject's identity, history, notable facts, relationships, and public statements."
     )
+    subject_death_year: int | None = Field(
+        default=None,
+        description="The year the subject died, as a whole number. A year before the common era is negative (322 BC is -322). Null when the subject is living, when the subject is not a person, or when the year of death is unknown.",
+    )
+    disambiguating_phrase: str = Field(
+        default="",
+        description="A short phrase that tells the subject apart from every namesake: the role, the place, and the years of the subject, for example 'ancient Greek philosopher of Stagira, 384–322 BC'. Do not repeat the subject's name inside the phrase.",
+    )
 
 
 class TopicQueries(BaseModel):
@@ -170,10 +235,29 @@ class ExtractedFact(BaseModel):
 class ExtractedFacts(BaseModel):
     """Every fact one source states about the subject."""
 
-    subject_present: bool = Field(
-        description="Whether the source is actually about the subject (not a namesake or an unrelated page)."
+    subject_match: Literal["same_subject", "different_subject", "uncertain"] = Field(
+        description="same_subject when the source is about the subject described in SUBJECT; different_subject when the source is about a namesake, another person, or an unrelated topic; uncertain when the source names the subject but gives too little to tell the subject from a namesake."
     )
     facts: list[ExtractedFact] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_legacy_subject_present(cls, values: Any) -> Any:
+        """Accept the earlier ``subject_present`` boolean in place of ``subject_match``.
+
+        A stored response or a test double written before ``subject_match``
+        existed supplies ``subject_present``. True reads as ``same_subject`` and
+        False reads as ``different_subject``.
+        """
+        if not isinstance(values, dict) or "subject_present" not in values:
+            return values
+        values = dict(values)
+        legacy_subject_present = values.pop("subject_present")
+        if not values.get("subject_match"):
+            values["subject_match"] = (
+                SUBJECT_MATCH_SAME if legacy_subject_present else SUBJECT_MATCH_DIFFERENT
+            )
+        return values
 
 
 class FactVerification(BaseModel):
@@ -205,6 +289,12 @@ The KNOWN_FACTS are what the avatar already holds about the subject. Read the kn
 Then cover the rest of the subject: who or what the subject is; history and dates; notable facts and achievements; relationships and context; public statements.
 Each topic names what the researcher must find out, in one or two sentences. Never invent facts about the subject here; only plan the research.
 </INSTRUCTIONS>
+
+<SUBJECT_ERA_AND_NAMESAKES>
+Report two anchors that every later research step uses to keep the subject apart from namesakes and to decide which kinds of media can exist for the subject.
+- subject_death_year: the year the subject died, as a whole number. Write a year before the common era as a negative number (322 BC is -322). Write null when the subject is living, when the subject is not a person, or when the year of death is unknown. A well-documented year of death of a famous historical subject is general knowledge and is not an invented fact.
+- disambiguating_phrase: one short phrase naming the role, the place, and the years of the subject, so a reader can tell the subject from every other bearer of the same name. Example for the philosopher Aristotle: "ancient Greek philosopher of Stagira, 384–322 BC". Build the disambiguating phrase from the SUBJECT inputs and the KNOWN_FACTS first. When the SUBJECT inputs leave the choice between namesakes open, choose the bearer of the name that the description and the hint from the creator point to, and write an empty disambiguating phrase only when nothing separates the subject from a namesake.
+</SUBJECT_ERA_AND_NAMESAKES>
 """
 
 QUERY_SYSTEM_PROMPT = """
@@ -307,7 +397,11 @@ You extract facts about one subject from a web page for an avatar of that subjec
 </ROLE>
 
 <INSTRUCTIONS>
-The SUBJECT names who or what the facts must be about. Read the SOURCE and decide first whether the source is actually about the subject; a namesake or an unrelated page is not.
+The SUBJECT names who or what the facts must be about. The SUBJECT may also carry a summary of the subject, a distinguishing phrase, and the year the subject died; use all three to tell the subject from a namesake.
+Read the SOURCE and decide first whether the source is about the subject, and report the decision as subject_match:
+- same_subject: the source describes the subject in SUBJECT. The role, the place, and the era in the source agree with the SUBJECT.
+- different_subject: the source describes a namesake, another person, or an unrelated topic. A different occupation, a different country, a different century, or a life that continues after the year the subject died each mark a different subject. Return no facts for a different_subject source.
+- uncertain: the source names the subject but gives too little about the role, the place, or the era to tell the subject from a namesake. Still extract the facts of an uncertain source; a person reviews the facts of an uncertain source before the avatar learns any of the facts.
 Extract every distinct atomic fact about the subject. Write each fact in the FIRST PERSON as the subject would state the fact ("I was born in ...", "I was unveiled in 1921 ..."), preserving names, dates, places, and numbers exactly as the source states them. Give each fact a concise context summary of the passage the fact came from.
 Never invent a fact. Never include facts about other people or things except as they relate to the subject.
 </INSTRUCTIONS>
@@ -361,17 +455,73 @@ async def score_similarity(query: str, texts: list[str]) -> list[float]:
 EventSink = Callable[[dict[str, Any]], None]
 
 
+def subject_predates_photography(subject_death_year: int | None) -> bool:
+    """Whether the subject died before any photograph of a person existed.
+
+    False when ``subject_death_year`` is None: a living subject, a subject that
+    is not a person, and a subject with an unknown year of death are all
+    treated as subjects a photograph can show.
+    """
+    return (
+        subject_death_year is not None
+        and subject_death_year < EARLIEST_PHOTOGRAPH_YEAR
+    )
+
+
+def subject_predates_sound_recording(subject_death_year: int | None) -> bool:
+    """Whether the subject died before any sound could be recorded.
+
+    False when ``subject_death_year`` is None, for the same reason
+    ``subject_predates_photography`` is False for an unknown year of death.
+    """
+    return (
+        subject_death_year is not None
+        and subject_death_year < EARLIEST_SOUND_RECORDING_YEAR
+    )
+
+
+def describe_year(year: int) -> str:
+    """Write a year the way a reader says the year: ``322 BC`` for ``-322``."""
+    return f"{abs(year)} BC" if year < 0 else str(year)
+
+
 def _subject_text(
     name: str,
     description: str | None,
     research_hint: str | None,
+    *,
+    subject_summary: str | None = None,
+    disambiguating_phrase: str | None = None,
+    subject_death_year: int | None = None,
 ) -> str:
-    """Return the subject block every prompt in the pipeline is given."""
+    """Return the subject block every prompt in the pipeline is given.
+
+    The three keyword arguments come from the scoping step. Before scoping the
+    subject block holds only the name, the description, and the hint from the
+    creator; after scoping the subject block also holds the scoped summary, the
+    distinguishing phrase, and the year of death, which are what let fact
+    extraction and the topic researcher tell the subject from a namesake. The
+    name stays on the first line because ``write_topic_queries`` reads the name
+    from the first line.
+    """
     parts = [f"Name: {name}"]
     if description:
         parts.append(f"Description: {description}")
     if research_hint:
         parts.append(f"Hint from the creator: {research_hint}")
+    if subject_summary and subject_summary.strip():
+        parts.append(f"Who or what {name} is: {subject_summary.strip()}")
+    if disambiguating_phrase and disambiguating_phrase.strip():
+        parts.append(
+            f"Distinguishing phrase (tells {name} apart from namesakes): "
+            f"{disambiguating_phrase.strip()}"
+        )
+    if subject_death_year is not None:
+        parts.append(
+            f"Year of death: {describe_year(subject_death_year)}. A source describing "
+            f"events in the life of a person after {describe_year(subject_death_year)} "
+            f"describes a different person."
+        )
     return "\n".join(parts)
 
 
@@ -565,10 +715,42 @@ async def reflect_on_topic(
         return ResearchReflection(topic_is_answered=True, follow_up_queries=[])
 
 
+def _subject_match_of(extracted: Any) -> str:
+    """Read the subject match from an extraction, tolerating the earlier boolean.
+
+    An extraction object carrying only the earlier ``subject_present`` boolean
+    reads as ``same_subject`` or ``different_subject``. An unreadable subject
+    match reads as ``uncertain``, so the facts go to the creator for review.
+    """
+    subject_match = getattr(extracted, "subject_match", None)
+    if subject_match in (
+        SUBJECT_MATCH_SAME,
+        SUBJECT_MATCH_DIFFERENT,
+        SUBJECT_MATCH_UNCERTAIN,
+    ):
+        return subject_match
+    legacy_subject_present = getattr(extracted, "subject_present", None)
+    if legacy_subject_present is not None:
+        return SUBJECT_MATCH_SAME if legacy_subject_present else SUBJECT_MATCH_DIFFERENT
+    return SUBJECT_MATCH_UNCERTAIN
+
+
 async def extract_facts(
-    sources: list[SearchResult], *, subject: str, concurrency: int, topic: str = ""
+    sources: list[SearchResult],
+    *,
+    subject: str,
+    concurrency: int,
+    topic: str = "",
+    rejected_source_urls: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Every extracted fact with the URL of the source that stated the fact."""
+    """Every extracted fact with the URL of the source that stated the fact.
+
+    Each fact carries ``subject_match``: ``same_subject`` for a fact from a page
+    confirmed to be about the subject, ``uncertain`` for a fact from a page that
+    could not be told apart from a page about a namesake. A page judged
+    ``different_subject`` contributes no fact, and the address of the page is
+    appended to ``rejected_source_urls`` when the caller passes a list.
+    """
     semaphore = asyncio.Semaphore(max(1, concurrency))
 
     async def _extract(source: SearchResult) -> list[dict[str, Any]]:
@@ -588,7 +770,10 @@ async def extract_facts(
                     "Fact extraction failed for %s: %s", source.url, extraction_error
                 )
                 return []
-        if not extracted.subject_present:
+        subject_match = _subject_match_of(extracted)
+        if subject_match == SUBJECT_MATCH_DIFFERENT:
+            if rejected_source_urls is not None:
+                rejected_source_urls.append(source.url)
             return []
         return [
             {
@@ -598,6 +783,7 @@ async def extract_facts(
                 "source_title": source.title,
                 "origin": FACT_ORIGIN_WEB,
                 "topic": topic,
+                "subject_match": subject_match,
             }
             for item in extracted.facts
             if item.fact.strip()
@@ -943,14 +1129,20 @@ async def research_one_topic(
             "facts": [],
             "queries": queries_run,
             "compressed_research": "",
+            "rejected_sources": [],
         }
 
     emit({"type": "research_progress", "stage": "compressing", "topic": topic.topic})
     compressed = await compress_topic_research(subject, topic, researched["messages"])
 
     emit({"type": "research_progress", "stage": "extracting", "topic": topic.topic})
+    rejected_source_urls: list[str] = []
     facts = await extract_facts(
-        topic_sources, subject=subject, concurrency=concurrency, topic=topic.topic
+        topic_sources,
+        subject=subject,
+        concurrency=concurrency,
+        topic=topic.topic,
+        rejected_source_urls=rejected_source_urls,
     )
     emit(
         {
@@ -958,6 +1150,7 @@ async def research_one_topic(
             "stage": "extracted",
             "topic": topic.topic,
             "facts": len(facts),
+            "rejected_sources": len(rejected_source_urls),
         }
     )
     return {
@@ -966,6 +1159,7 @@ async def research_one_topic(
         "facts": facts,
         "queries": queries_run,
         "compressed_research": compressed,
+        "rejected_sources": rejected_source_urls,
     }
 
 
@@ -1011,10 +1205,25 @@ async def verify_cluster(cluster: list[dict[str, Any]]) -> dict[str, Any]:
     A cluster holding only the fact the avatar already holds is reported as
     ``already_held``: nothing on the web spoke to the claim, so there is
     nothing to add and nothing to review.
+
+    A verifier call that raises yields ``verification_failed``. The cluster is
+    never applied on the strength of the first statement in the cluster: a
+    cluster the verifier could not judge may hold a contradiction, so
+    ``partition_verified_facts`` sends the cluster to the creator.
+
+    ``uncertain_subject_source_urls`` names the sources in the cluster whose
+    page could not be confirmed to be about the subject.
     """
     source_urls = sorted({fact["source_url"] for fact in cluster})
     existing_fact = _existing_fact_in(cluster)
     web_facts = [fact for fact in cluster if fact.get("origin") != FACT_ORIGIN_IDENTITY]
+    uncertain_subject_source_urls = sorted(
+        {
+            fact["source_url"]
+            for fact in web_facts
+            if fact.get("subject_match") == SUBJECT_MATCH_UNCERTAIN
+        }
+    )
     if existing_fact is not None and not web_facts:
         return {
             "status": "already_held",
@@ -1026,6 +1235,7 @@ async def verify_cluster(cluster: list[dict[str, Any]]) -> dict[str, Any]:
             "statements": [existing_fact["fact"]],
             "existing_fact": existing_fact["fact"],
             "topics": [],
+            "uncertain_subject_source_urls": [],
         }
     topics = sorted({fact.get("topic") or "" for fact in web_facts} - {""})
     if len(source_urls) == 1:
@@ -1040,7 +1250,11 @@ async def verify_cluster(cluster: list[dict[str, Any]]) -> dict[str, Any]:
             "statements": [fact["fact"] for fact in cluster],
             "existing_fact": None,
             "topics": topics,
+            "uncertain_subject_source_urls": uncertain_subject_source_urls,
         }
+    supporting_source_urls = [
+        url for url in source_urls if not url.startswith(IDENTITY_SOURCE_PREFIX)
+    ]
     human_text = (
         "<CANDIDATE_STATEMENTS>\n"
         + "\n".join(f"- [{fact['source_url']}] {fact['fact']}" for fact in cluster)
@@ -1052,23 +1266,49 @@ async def verify_cluster(cluster: list[dict[str, Any]]) -> dict[str, Any]:
         )
     except Exception as verification_error:  # noqa: BLE001
         logger.warning("Fact verification failed: %s", verification_error)
-        verification = FactVerification(
-            status="unverified",
-            proposed_fact=web_facts[0]["fact"],
-            reasoning=f"Verification failed: {verification_error}",
-        )
+        return {
+            "status": VERIFICATION_STATUS_FAILED,
+            "proposed_fact": web_facts[0]["fact"],
+            "fact_context": (web_facts[0].get("fact_context") or ""),
+            "supporting_source_urls": supporting_source_urls,
+            "conflicting_statements": [],
+            "reasoning": (
+                "The automatic comparison of the sources did not complete "
+                f"({verification_error}), so the sources may disagree."
+            ),
+            "statements": [fact["fact"] for fact in cluster],
+            "existing_fact": existing_fact["fact"] if existing_fact else None,
+            "topics": topics,
+            "uncertain_subject_source_urls": uncertain_subject_source_urls,
+        }
     return {
         "status": verification.status,
         "proposed_fact": verification.proposed_fact.strip() or web_facts[0]["fact"],
         "fact_context": (web_facts[0].get("fact_context") or ""),
-        "supporting_source_urls": [
-            url for url in source_urls if not url.startswith(IDENTITY_SOURCE_PREFIX)
-        ],
+        "supporting_source_urls": supporting_source_urls,
         "conflicting_statements": list(verification.conflicting_statements),
         "reasoning": verification.reasoning,
         "statements": [fact["fact"] for fact in cluster],
         "existing_fact": existing_fact["fact"] if existing_fact else None,
         "topics": topics,
+        "uncertain_subject_source_urls": uncertain_subject_source_urls,
+    }
+
+
+def _held_for_review(
+    entry: dict[str, Any], *, review_reason: str, explanation: str
+) -> dict[str, Any]:
+    """Copy one verified cluster with the reason the creator must decide the cluster.
+
+    ``explanation`` is a sentence the creator can read; the explanation leads
+    the ``reasoning`` text because ``reasoning`` is what the review panel and
+    the avatar settings show beside the proposed fact.
+    """
+    earlier_reasoning = str(entry.get("reasoning") or "").strip()
+    return {
+        **entry,
+        "review_reason": review_reason,
+        "reasoning": f"{explanation} {earlier_reasoning}".strip(),
     }
 
 
@@ -1077,10 +1317,19 @@ def partition_verified_facts(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split the verified clusters into what is applied now and what needs review.
 
-    Only a contradiction needs a person: an ``inconsistent`` cluster is held
-    back as a proposal. Everything else the web stated is written into the
-    avatar's identity immediately, minus the clusters that only restate a fact
-    the avatar already holds — those are already learned.
+    Three kinds of cluster need a person and are held back as proposals:
+
+    * an ``inconsistent`` cluster, where the sources contradict each other or
+      contradict a fact the avatar already holds;
+    * a ``verification_failed`` cluster, where the verifier could not be asked
+      and a contradiction may therefore have gone unseen;
+    * a cluster holding a fact from a page whose subject match was
+      ``uncertain``, where the page may describe a namesake.
+
+    Everything else the web stated is written into the avatar's identity
+    immediately — including a claim stated by a single page confirmed to be
+    about the subject — minus the clusters that only restate a fact the avatar
+    already holds, which are already learned.
     """
     to_apply: list[dict[str, Any]] = []
     to_review: list[dict[str, Any]] = []
@@ -1089,17 +1338,69 @@ def partition_verified_facts(
             to_review.append(entry)
         elif entry["status"] == "already_held":
             continue
+        elif entry["status"] == VERIFICATION_STATUS_FAILED:
+            to_review.append(
+                _held_for_review(
+                    entry,
+                    review_reason=REVIEW_REASON_VERIFICATION_FAILED,
+                    explanation=(
+                        "The research could not finish checking this fact against "
+                        "the sources, so the fact was not learned automatically. "
+                        "Please confirm, correct, or discard the fact."
+                    ),
+                )
+            )
         elif entry.get("existing_fact"):
             # The web agrees with what the avatar already holds; adding the
             # same claim a second time would only duplicate the identity.
             continue
+        elif entry.get("uncertain_subject_source_urls"):
+            uncertain_addresses = ", ".join(entry["uncertain_subject_source_urls"][:3])
+            to_review.append(
+                _held_for_review(
+                    entry,
+                    review_reason=REVIEW_REASON_UNCERTAIN_SUBJECT,
+                    explanation=(
+                        "The research could not confirm that the page stating this "
+                        "fact is about this subject and not about a different "
+                        f"person or thing with the same name ({uncertain_addresses}). "
+                        "Please confirm, correct, or discard the fact."
+                    ),
+                )
+            )
         else:
             to_apply.append(entry)
     return to_apply, to_review
 
 
-def verified_source_urls(to_apply: list[dict[str, Any]], *, limit: int) -> list[str]:
-    """Rank the source URLs behind facts the research verified, best-supported first.
+def is_media_source_address(url: str) -> bool:
+    """Whether an address leads to media rather than to a plain article page.
+
+    An address is media when ``URLDocumentLoaderClass._classify_url`` routes the
+    address anywhere other than ``article`` (a YouTube video, a post, a profile
+    the loader expands), or when the path of the address ends in an audio, a
+    video, or a PDF extension.
+    """
+    from urllib.parse import urlparse
+
+    from src.anubis.utils.classes.URLDocumentLoaderClass import _classify_url
+
+    try:
+        if _classify_url(url) != "article":
+            return True
+        path = (urlparse(url).path or "").lower()
+    except Exception:  # noqa: BLE001 - an unreadable address is not media
+        return False
+    return path.endswith(_MEDIA_FILE_EXTENSIONS)
+
+
+def verified_source_urls(
+    to_apply: list[dict[str, Any]],
+    *,
+    limit: int,
+    subject_predates_sound_recording: bool = False,
+) -> list[str]:
+    """Rank the media addresses behind facts the research verified, best-supported first.
 
     Only sources that actually corroborated a fact are handed to the media
     pipeline. A page the search returned and nothing was verified from is not
@@ -1107,10 +1408,21 @@ def verified_source_urls(to_apply: list[dict[str, Any]], *, limit: int) -> list[
     is the ceiling on how many sources one research run may send through, so a
     single run can never start an unbounded batch of transcriptions.
 
+    Only media is handed over: a recording, a video, a PDF, a post. A plain
+    article page is left out, because the research already read and verified
+    the encyclopedia pages. Re-ingesting the encyclopedia pages through the
+    media pipeline floods the ``identity`` namespace, and the ``identity``
+    namespace is loaded in full on every turn.
+
+    Nothing is handed over when ``subject_predates_sound_recording`` is True:
+    no recording of a subject who died before sound recording can exist, so
+    every media address behind a fact about such a subject is a recording of
+    other people talking about the subject.
+
     Sources are ordered by how many verified facts each one supported, so when
-    the cap bites it keeps the sources the research leaned on most.
+    the cap bites the cap keeps the sources the research leaned on most.
     """
-    if limit <= 0:
+    if limit <= 0 or subject_predates_sound_recording:
         return []
     support_count: dict[str, int] = {}
     for entry in to_apply:
@@ -1120,7 +1432,8 @@ def verified_source_urls(to_apply: list[dict[str, Any]], *, limit: int) -> list[
                 continue
             support_count[cleaned] = support_count.get(cleaned, 0) + 1
     ranked = sorted(support_count.items(), key=lambda pair: (-pair[1], pair[0]))
-    return [url for url, _ in ranked[:limit]]
+    media_addresses = [url for url, _ in ranked if is_media_source_address(url)]
+    return media_addresses[:limit]
 
 
 # ── writing facts and proposals into the store ──────────────────────────────
@@ -1168,7 +1481,11 @@ def build_identity_document(
 def build_proposal_document(
     verified: dict[str, Any], *, creator_id: str, assistant_id: str, subject_name: str
 ) -> Document:
-    """One contradiction, held for the creator to accept, edit, or ignore."""
+    """One fact held for the creator to accept, edit, or ignore.
+
+    ``review_reason`` records why the fact is held: ``inconsistent``,
+    ``verification_failed``, or ``uncertain_subject``.
+    """
     from src.anubis.utils.tools.identity.identity_tools import wrap_fact_with_context
 
     fact_id = str(uuid.uuid4())
@@ -1193,6 +1510,11 @@ def build_proposal_document(
             "statements": list(verified.get("statements") or []),
             "existing_fact": verified.get("existing_fact"),
             "reasoning": verified.get("reasoning") or "",
+            "review_reason": verified.get("review_reason")
+            or REVIEW_REASON_INCONSISTENT,
+            "uncertain_subject_source_urls": list(
+                verified.get("uncertain_subject_source_urls") or []
+            ),
             "subject_name": subject_name,
             "user_id": creator_id,
             "assistant_id": assistant_id,
@@ -1249,10 +1571,23 @@ async def run_deep_research(
             "open_questions": brief.open_questions,
             "topics": [topic.topic for topic in brief.topics],
             "known_facts": len(existing_facts),
+            "subject_death_year": brief.subject_death_year,
+            "disambiguating_phrase": brief.disambiguating_phrase,
         }
     )
     if is_cancelled():
         return {"cancelled": True}
+
+    # From here on every prompt reads the scoped subject: the summary, the
+    # distinguishing phrase, and the year of death are what keep a namesake out.
+    subject = _subject_text(
+        subject_name,
+        subject_description,
+        research_hint,
+        subject_summary=brief.subject_summary,
+        disambiguating_phrase=brief.disambiguating_phrase,
+        subject_death_year=brief.subject_death_year,
+    )
 
     emit({"type": "research_progress", "stage": "researching"})
     topic_results = await asyncio.gather(
@@ -1282,6 +1617,7 @@ async def run_deep_research(
     # this is the readable account of what the research actually read, kept on
     # the job summary so the run can be inspected after the fact.
     compressed_by_topic: dict[str, str] = {}
+    rejected_source_urls: list[str] = []
     for result in topic_results:
         web_facts.extend(result["facts"])
         queries_run.extend(result["queries"])
@@ -1289,6 +1625,17 @@ async def run_deep_research(
             compressed_by_topic[result["topic"]] = result["compressed_research"]
         for source in result["sources"]:
             sources_by_url.setdefault(source.url, source)
+        for rejected_url in result.get("rejected_sources") or []:
+            if rejected_url not in rejected_source_urls:
+                rejected_source_urls.append(rejected_url)
+    # A page judged to be about a different subject under any topic is a page
+    # about a namesake under every topic, so no fact from a rejected page stays.
+    if rejected_source_urls:
+        web_facts = [
+            fact
+            for fact in web_facts
+            if fact.get("source_url") not in rejected_source_urls
+        ]
 
     from src.anubis.utils.tokenizer import count_tokens
 
@@ -1302,8 +1649,15 @@ async def run_deep_research(
             "sources": len(sources_by_url),
             "facts": len(web_facts),
             "tokens_read": tokens_read,
+            "rejected_sources": len(rejected_source_urls),
         }
     )
+    # The rejected pages were read and are counted above. Past this point the
+    # rejected pages are dropped, so a picture or an account found on a page
+    # about a namesake never reaches the portrait search or the run summary's
+    # ``sources``.
+    for rejected_url in rejected_source_urls:
+        sources_by_url.pop(rejected_url, None)
 
     # Acquiring the portrait and the voice needs the pages this research just
     # read, and nothing that comes after. Start it here, alongside verification,
@@ -1321,6 +1675,8 @@ async def run_deep_research(
                 assistant_id=assistant_id,
                 subject_name=subject_name,
                 subject_summary=brief.subject_summary,
+                subject_death_year=brief.subject_death_year,
+                disambiguating_phrase=brief.disambiguating_phrase,
                 sources=list(sources_by_url.values()),
                 gateway=bootstrap,
                 emit=emit,
@@ -1392,6 +1748,9 @@ async def run_deep_research(
     media_source_urls = verified_source_urls(
         to_apply,
         limit=int(getattr(context, "deep_research_max_media_items", 0) or 0),
+        subject_predates_sound_recording=subject_predates_sound_recording(
+            brief.subject_death_year
+        ),
     )
 
     # Wait for the acquisition that was started alongside verification. It is
@@ -1430,6 +1789,9 @@ async def run_deep_research(
     )
     return {
         "subject_summary": brief.subject_summary,
+        "subject_death_year": brief.subject_death_year,
+        "disambiguating_phrase": brief.disambiguating_phrase,
+        "rejected_sources": rejected_source_urls,
         "open_questions": brief.open_questions,
         "media_source_urls": media_source_urls,
         "bootstrap": bootstrap_summary,
@@ -1467,7 +1829,11 @@ def _item_document(item: Any) -> Document | None:
 async def list_proposals(
     store: Any, creator_id: str, assistant_id: str
 ) -> list[dict[str, Any]]:
-    """Every inconsistency still waiting for the creator's decision."""
+    """Every researched fact still waiting for the creator's decision.
+
+    Contradictions come first, then the facts the verifier could not judge,
+    then the facts from a page that may be about a namesake.
+    """
     try:
         items = await store.asearch(
             research_proposal_namespace(creator_id, assistant_id), limit=1000
@@ -1494,13 +1860,20 @@ async def list_proposals(
                 "statements": metadata.get("statements") or [],
                 "existing_fact": metadata.get("existing_fact"),
                 "reasoning": metadata.get("reasoning"),
+                "review_reason": metadata.get("review_reason")
+                or REVIEW_REASON_INCONSISTENT,
                 "proposed_at": metadata.get("proposed_at"),
             }
         )
-    order = {"inconsistent": 0, "unverified": 1, "consistent": 2}
+    order = {
+        "inconsistent": 0,
+        VERIFICATION_STATUS_FAILED: 1,
+        "unverified": 2,
+        "consistent": 3,
+    }
     proposals.sort(
         key=lambda proposal: (
-            order.get(proposal["verification_status"], 3),
+            order.get(proposal["verification_status"], 4),
             proposal["proposed_at"] or "",
         )
     )
@@ -1582,6 +1955,8 @@ async def resolve_proposals(
 
 
 __all__ = [
+    "EARLIEST_PHOTOGRAPH_YEAR",
+    "EARLIEST_SOUND_RECORDING_YEAR",
     "PROPOSAL_STATUS_PENDING",
     "RESEARCH_FACT_SOURCE",
     "RESEARCH_PROPOSAL_KIND",
@@ -1593,6 +1968,7 @@ __all__ = [
     "build_research_brief",
     "cluster_facts",
     "extract_facts",
+    "is_media_source_address",
     "list_proposals",
     "load_existing_identity_facts",
     "partition_verified_facts",
@@ -1600,5 +1976,8 @@ __all__ = [
     "research_proposal_namespace",
     "resolve_proposals",
     "run_deep_research",
+    "subject_predates_photography",
+    "subject_predates_sound_recording",
+    "verified_source_urls",
     "verify_cluster",
 ]

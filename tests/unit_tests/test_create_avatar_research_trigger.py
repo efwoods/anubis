@@ -120,16 +120,10 @@ async def test_the_avatar_survives_research_failing_to_start(
 async def test_the_kill_switch_stops_only_the_automatic_trigger(
     created_avatar_environment,
 ):
-    created_avatar_environment.setattr(
-        webapp_module.app.state,
-        "context",
-        SimpleNamespace(
-            anonymous_user_id="anonymous",
-            admin_user_id="the-admin",
-            research_on_create_enabled="false",
-        ),
-        raising=False,
-    )
+    # The fixture's context object is switched off in place: patching the
+    # ``context`` attribute of the application state a second time fails at
+    # teardown, and the fixture discards the context object afterwards.
+    webapp_module.app.state.context.research_on_create_enabled = "false"
 
     def _must_not_run(app_state, current_user, **kwargs):
         raise AssertionError("research must not start when the switch is off")
@@ -165,3 +159,72 @@ async def test_an_anonymous_caller_still_cannot_create_an_avatar(
         name=ASSISTANT_NAME, current_user=_current_user("anonymous")
     )
     assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_start_research_false_creates_the_avatar_without_a_research_job(
+    created_avatar_environment,
+):
+    """``start_research=false`` is how an avatar is created, re-keyed, and only
+    then researched under the final assistant identifier."""
+
+    def _must_not_run(app_state, current_user, **kwargs):
+        raise AssertionError("research must not start when start_research is false")
+
+    created_avatar_environment.setattr(
+        webapp_module, "_start_deep_research_job", _must_not_run
+    )
+    starter_requests = []
+
+    def _refresh_starters(app_state, current_user, **kwargs):
+        starter_requests.append(kwargs)
+        return "conversation-starters-coroutine"
+
+    created_avatar_environment.setattr(
+        webapp_module, "refresh_avatar_conversation_starters", _refresh_starters
+    )
+    scheduled = []
+    from src.api import message_stops
+
+    created_avatar_environment.setattr(
+        message_stops, "schedule_background", scheduled.append
+    )
+
+    response = await webapp_module.create_avatar(
+        name=ASSISTANT_NAME,
+        start_research=False,
+        current_user=_current_user(),
+    )
+    import json
+
+    body = json.loads(response.body)
+    assert response.status_code == 200
+    assert body["assistant_id"]
+    assert "research_job" not in body
+    # The fallback still runs: the conversation starters are written in the
+    # background from the name and description.
+    assert scheduled == ["conversation-starters-coroutine"]
+    assert starter_requests[0]["assistant_id"] == body["assistant_id"]
+
+
+@pytest.mark.asyncio
+async def test_start_research_true_cannot_override_the_kill_switch(
+    created_avatar_environment,
+):
+    # The fixture's context object is switched off in place: patching the
+    # ``context`` attribute of the application state a second time fails at
+    # teardown, and the fixture discards the context object afterwards.
+    webapp_module.app.state.context.research_on_create_enabled = "false"
+
+    def _must_not_run(app_state, current_user, **kwargs):
+        raise AssertionError("research must not start when the switch is off")
+
+    created_avatar_environment.setattr(
+        webapp_module, "_start_deep_research_job", _must_not_run
+    )
+    response = await webapp_module.create_avatar(
+        name=ASSISTANT_NAME, start_research=True, current_user=_current_user()
+    )
+    import json
+
+    assert "research_job" not in json.loads(response.body)

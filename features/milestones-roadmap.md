@@ -291,6 +291,8 @@ Users are meant to login with social media and subscribe so that new posts will 
 Prerequisites / Infrastructure
 Before the pipeline runs at all, three things must be in place. Users authenticate via social media, and their accounts are crawled for content on initial setup, then subscribed to for ongoing updates. Each user is limited to one personal avatar and must be verified with name, phone number, address, one social media account, and email. Deep research then automatically researches facts about the target, with human verification of facts and sources before they enter the pipeline.
 
+Social integration (sign in to prove a social account, then each new post becomes a verbatim quote with described images; X first, Afterlife tools, feeds as the fallback): tabled 2026-12-09. Gaps, work items, prerequisites and open questions are in `features/social_integration.md`.
+
 Phase 1 — Data Ingestion (Step 1) ✅ Complete
 The /update_avatar_identity_with_media endpoint accepts files and URLs from authenticated users. Files are read, their MIME type is captured, and they are packaged into media_items with user and assistant context. This feeds the process_media_graph subgraph. Anonymous user support is live via get_current_user_or_anonymous_user.
 

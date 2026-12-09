@@ -3,9 +3,9 @@ name: deploy-production
 # Deploys the Anubis API to the EC2 instance on every push to main (a merged
 # pull request is a push to main). A GitHub-hosted job signs in to AWS through
 # OpenID Connect and asks AWS Systems Manager Run Command to run
-# scripts/deploy.sh on the EC2 instance: no stored AWS keys, no open SSH port,
+# scripts/deploy.sh on the EC2 instance: no stored AWS keys, no SSH connection,
 # and no self-hosted runner on a public repository.
-# One-time setup: DEPLOY.md, section 4.
+# One-time setup: DEPLOY.md.
 
 on:
   push:
@@ -17,13 +17,36 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
+  # A deploy script with a syntax error, or a compose file that no longer
+  # parses, would fail on the EC2 instance after the checkout has already moved.
+  # The validate job catches both on the GitHub-hosted runner first.
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the deploy scripts and the compose files
+        run: |
+          for script_file in scripts/deploy.sh scripts/backup_postgres.sh deploy/ec2_bootstrap.sh deploy/aws_setup.sh; do
+            bash -n "$script_file"
+          done
+          printf 'PG_USER=postgres\nPG_PASSWORD=placeholder\nPG_DB=postgres\n' > .env
+          docker compose \
+            -f docker-compose-prod.yml \
+            -f docker-compose-postgres.yml \
+            -f docker-compose-ec2.yml \
+            config --quiet
+
   deploy:
+    needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    permissions:
+      id-token: write
+      contents: read
     env:
       INSTANCE_IDENTIFIER: ${{ secrets.EC2_INSTANCE_ID }}
       DEPLOY_COMMAND: /opt/anubis/scripts/deploy.sh ${{ github.sha }}

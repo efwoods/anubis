@@ -1,0 +1,32 @@
+# EC2-only additions to the production stack. scripts/deploy.sh layers
+# docker-compose-ec2.yml on top of docker-compose-prod.yml and
+# docker-compose-postgres.yml:
+#
+#   docker compose -f docker-compose-prod.yml -f docker-compose-postgres.yml \
+#       -f docker-compose-ec2.yml up -d
+#
+# The three files share the compose project `anubis` (the directory name of
+# /opt/anubis), so the `postgres` service joins the project network and the
+# production API reaches Postgres at the host name `postgres`. The production
+# .env on the EC2 instance therefore carries `@postgres:5432` in POSTGRES_URI,
+# VECTORSTORE_POSTGRES_URI and ASYNC_POSTGRES_STORE_URI where the local .env
+# carries `@host.docker.internal:5432`.
+#
+# docker-compose-ec2.yml is a separate file because docker-compose-prod.yml
+# also runs on a host where Postgres is started separately; a `depends_on`
+# naming a service that docker-compose-prod.yml does not define would make
+# docker-compose-prod.yml invalid when used alone.
+
+services:
+    postgres:
+        # docker-compose-postgres.yml logs every connection and every modifying
+        # statement for local debugging. Production runs with default logging so
+        # the statement log does not fill the EC2 disk.
+        command: ["postgres"]
+
+    langgraph-api-prod:
+        # An EC2 reboot must bring the production API back without a deploy.
+        restart: unless-stopped
+        depends_on:
+            postgres:
+                condition: service_healthy

@@ -1,0 +1,14 @@
+[Unit]
+Description=cloudflared tunnel for api.neuralnexus.site and checkout-api.neuralnexus.site
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+TimeoutStartSec=0
+Type=notify
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --config /etc/cloudflared/config.yml run
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

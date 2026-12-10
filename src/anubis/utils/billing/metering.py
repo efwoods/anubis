@@ -943,7 +943,7 @@ def resolve_model_token_prices(
             price("image_model_prompt_cost"),
             price("image_model_completion_cost"),
             price("image_model_cached_prompt_cost"),
-            0.0,
+            price("image_model_cache_write_cost"),
         )
     if names_match(getattr(context, "classification_model", None)):
         return (

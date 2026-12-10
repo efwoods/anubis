@@ -59,3 +59,25 @@ def test_zero_token_turn_writes_nothing():
     _attach_token_usage_metadata(final, [final], context=_context())
     assert "token_usage" not in (final.response_metadata or {})
     assert "total_cost" not in (final.response_metadata or {})
+
+
+def test_a_cache_write_by_the_image_model_is_priced_at_the_image_model_cache_write_cost():
+    """MODEL and IMAGE_MODEL can name one model; a cache write must not be priced at zero."""
+    from types import SimpleNamespace
+
+    from src.anubis.utils.billing.metering import resolve_model_token_prices
+
+    context = SimpleNamespace(
+        image_model="gpt-6-luna",
+        image_model_prompt_cost=0.0000001,
+        image_model_completion_cost=0.0000005,
+        image_model_cached_prompt_cost=0.00000001,
+        image_model_cache_write_cost=0.000000125,
+    )
+
+    assert resolve_model_token_prices("gpt-6-luna", context) == (
+        0.0000001,
+        0.0000005,
+        0.00000001,
+        0.000000125,
+    )

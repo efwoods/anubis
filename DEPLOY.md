@@ -131,6 +131,7 @@ To deploy by hand, on the instance: `sudo /opt/anubis/scripts/deploy.sh $(git -C
    ADMINISTRATOR_ADDRESS=<public IPv4 address of the local machine> bash aws_setup.sh
    ```
    `deploy/aws_setup.sh` creates the instance role, the security group, the instance, the GitHub OpenID Connect provider and the deploy role, and prints the instance identifier, the deploy role ARN and the public address. The instance runs `deploy/ec2_bootstrap.sh` on first boot (swap file, Docker, both clones, the backup timer, `cloudflared` installed but stopped).
+   **An EC2 instance made by hand** (the production EC2 instance `anubis-prod`, Ubuntu 26.04, adopted on 2026-12-10): pass the Name tag of the existing EC2 instance as `INSTANCE_NAME`, and `deploy/aws_setup.sh` creates the roles for the existing EC2 instance and launches nothing. `deploy/aws_setup.sh` does three things only for an EC2 instance that `deploy/aws_setup.sh` launches, so do the three things by hand: attach the instance profile (`aws ec2 associate-iam-instance-profile --instance-id <instance identifier> --iam-instance-profile Name=anubis-ec2-instance`), turn on termination protection (`aws ec2 modify-instance-attribute --instance-id <instance identifier> --disable-api-termination`), and run `deploy/ec2_bootstrap.sh` as root over SSH. The existing EC2 instance keeps the security group of the existing EC2 instance; the security group `anubis-production` that `deploy/aws_setup.sh` creates stays unattached.
 2. **GitHub secrets**, on both repositories:
    ```bash
    for repository in efwoods/anubis efwoods/anubis-customer-portal; do
@@ -140,6 +141,8 @@ To deploy by hand, on the instance: `sudo /opt/anubis/scripts/deploy.sh $(git -C
    ```
 
 ### Cutover (run from the local machine)
+
+**Carried out on 2026-12-10 with a fresh production database (Evan's decision):** steps 3 and 6 (the dump and the restore) were skipped, and the production API created an empty schema on first start. The earlier production data remains in the local `postgres16` database, which is now the dev database only.
 
 `ADDRESS` is the public address printed by `deploy/aws_setup.sh`; `KEY` is `~/.ssh/aws-key-anubis.pem`.
 

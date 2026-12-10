@@ -40,7 +40,19 @@ if ! grep -q "^$swap_file " /etc/fstab; then
 fi
 
 apt-get update
-apt-get install -y git curl ca-certificates docker.io docker-compose-v2 docker-buildx
+apt-get install -y git curl ca-certificates
+
+# An EC2 instance prepared by hand may already carry Docker from the Docker
+# package repository (docker-ce, docker-compose-plugin, docker-buildx-plugin).
+# The Ubuntu Docker packages own the same files as the Docker repository
+# packages, so installing the Ubuntu Docker packages beside the Docker
+# repository packages fails and removes the running Docker engine. The Ubuntu
+# Docker packages are installed only when a Docker command is missing.
+if ! command -v docker >/dev/null 2>&1 ||
+    ! docker compose version >/dev/null 2>&1 ||
+    ! docker buildx version >/dev/null 2>&1; then
+    apt-get install -y docker.io docker-compose-v2 docker-buildx
+fi
 
 # Docker keeps container logs forever by default; cap the container logs so the
 # production API log cannot fill the EC2 disk.

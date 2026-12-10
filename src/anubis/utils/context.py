@@ -208,6 +208,9 @@ class GlobalContext:
     image_model_cached_prompt_cost: float = 0.0
     # metadata={"description": "Cost of one image-model input token served from the prompt cache."},
 
+    image_model_cache_write_cost: float = 0.0
+    # metadata={"description": "Cost of one image-model input token written to the prompt cache. Env IMAGE_MODEL_CACHE_WRITE_COST."},
+
     image_model_reasoning_effort: str = field(
         default="minimal",
         metadata={

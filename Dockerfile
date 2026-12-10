@@ -11,7 +11,8 @@ RUN for dep in /deps/*; do \
         if [ -d "$dep" ]; then \
             echo "Installing $dep"; \
             (cd "$dep" && PYTHONDONTWRITEBYTECODE=1 uv pip install --system --no-cache-dir \
-                --link-mode=copy -c /api/constraints.txt -e .); \
+                --link-mode=copy -c /api/constraints.txt \
+                -c /deps/anubis/production-constraints.txt -e .); \
         fi; \
     done
 

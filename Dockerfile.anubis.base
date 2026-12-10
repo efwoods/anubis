@@ -1,4 +1,12 @@
-FROM langchain/langgraph-api:3.12-wolfi
+# The base image tag is pinned to one langgraph-api version. The floating tag
+# langchain/langgraph-api:3.12-wolfi moved from langgraph-api 0.11.1 (the local
+# image) to langgraph-api 0.20.0 between two builds, so the image built on the
+# EC2 instance on 2026-12-10 carried 185 package versions that the local image
+# did not carry, and the production API failed where the local API worked
+# (CORS headers, the shape of a model reply). To move to a newer langgraph-api
+# version: change the tag here, rebuild the local image, test the local image,
+# and regenerate production-constraints.txt from the tested local image.
+FROM langchain/langgraph-api:0.11.1-py3.12-wolfi
 
 # -- System dependencies (cached layer; placed before ADD so source changes don't invalidate it) --
 # Native shared libs required at runtime by the audio stack (torch, torchaudio,
@@ -41,7 +49,7 @@ ADD . /deps/anubis
 # -- End of local package . --
 
 # -- Installing all local dependencies --
-RUN for dep in /deps/*; do             echo "Installing $dep";             if [ -d "$dep" ]; then                 echo "Installing $dep";                 (cd "$dep" && PYTHONDONTWRITEBYTECODE=1 uv pip install --system --no-cache-dir -c /api/constraints.txt -e .);             fi;         done
+RUN for dep in /deps/*; do             echo "Installing $dep";             if [ -d "$dep" ]; then                 echo "Installing $dep";                 (cd "$dep" && PYTHONDONTWRITEBYTECODE=1 uv pip install --system --no-cache-dir -c /api/constraints.txt -c /deps/anubis/production-constraints.txt -e .);             fi;         done
 # -- End of local dependencies install --
 
 # NLTK corpora for the stylometric feature extractor

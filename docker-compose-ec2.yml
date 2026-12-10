@@ -27,6 +27,17 @@ services:
     langgraph-api-prod:
         # An EC2 reboot must bring the production API back without a deploy.
         restart: unless-stopped
+        # python /api/healthcheck.py takes about 1.7 seconds on an idle
+        # t3.medium, and the healthcheck timeout inherited from the base image
+        # is 2 seconds. A build or any memory pressure pushes the healthcheck
+        # past 2 seconds, so a production API that answers /ok in 4
+        # milliseconds was marked unhealthy and scripts/deploy.sh failed the
+        # deploy (2026-12-10). The production API also needs about 50 seconds
+        # to start, so failed healthchecks inside the first 120 seconds do not
+        # count.
+        healthcheck:
+            timeout: 15s
+            start_period: 120s
         depends_on:
             postgres:
                 condition: service_healthy

@@ -90,7 +90,7 @@ main() {
     # image only when a base image input changed or the base image is missing.
     if ! docker image inspect anubis-base:latest >/dev/null 2>&1 ||
         run_git diff --name-only "$previous_commit" "$target_commit" |
-        grep -qE '^(Dockerfile\.anubis\.base|pyproject\.toml|uv\.lock)$'; then
+        grep -qE '^(Dockerfile\.anubis\.base|pyproject\.toml|uv\.lock|production-constraints\.txt)$'; then
         docker build -t anubis-base:latest -f Dockerfile.anubis.base .
     fi
 

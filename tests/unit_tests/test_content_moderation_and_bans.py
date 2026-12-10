@@ -201,6 +201,26 @@ class _FakeScreenResult:
         self.category_scores = scores
 
 
+
+@pytest.fixture(autouse=True)
+def second_reviewer_confirms_every_reported_violation(monkeypatch):
+    """The second reviewer agrees with the judge unless a test replaces the reviewer."""
+
+    async def confirming_reviewer(
+        content,
+        first_verdict_reasoning,
+        first_verdict_evidence,
+        platforms=None,
+        setting=None,
+        content_context=None,
+    ):
+        return moderation.ModerationViolationReview(
+            violation_confirmed=True, reasoning="confirmed"
+        )
+
+    monkeypatch.setattr(moderation, "invoke_moderation_review_model", confirming_reviewer)
+
+
 def _screen_response(flagged: bool, categories: dict, scores: dict):
     return SimpleNamespace(results=[_FakeScreenResult(flagged, categories, scores)])
 
@@ -259,7 +279,7 @@ def _verdict(
 async def test_judge_text_windows_long_content_and_reports_first_violation(monkeypatch):
     seen: list[str] = []
 
-    async def fake_model(content, platforms=None, setting=None):
+    async def fake_model(content, platforms=None, setting=None, content_context=None):
         seen.append(content)
         return _verdict(
             "BAD" in content,
@@ -280,7 +300,7 @@ async def test_judge_text_windows_long_content_and_reports_first_violation(monke
 async def test_judge_fails_open_on_model_error(monkeypatch):
     """A judge outage must let the turn through. Refusing here would be wrong."""
 
-    async def broken(content, platforms=None, setting=None):
+    async def broken(content, platforms=None, setting=None, content_context=None):
         raise RuntimeError("model down")
 
     monkeypatch.setattr(moderation, "invoke_moderation_model", broken)
@@ -290,7 +310,7 @@ async def test_judge_fails_open_on_model_error(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_judge_documents_returns_the_violating_source(monkeypatch):
-    async def fake_model(content, platforms=None, setting=None):
+    async def fake_model(content, platforms=None, setting=None, content_context=None):
         return _verdict(
             "pirated" in content,
             "pirated material" if "pirated" in content else "",
@@ -365,7 +385,7 @@ async def test_a_clean_message_ends_without_paying_for_the_judge(monkeypatch):
     async def fake_screen(text, context, setting=None):
         return _screen_response(False, {}, {"hate": 0.01})
 
-    async def fake_judge(content, platforms=None, setting=None):
+    async def fake_judge(content, platforms=None, setting=None, content_context=None):
         judged.append(content)
         return _verdict(False)
 
@@ -390,7 +410,7 @@ async def test_a_clean_upload_is_judged_anyway(monkeypatch):
     async def fake_screen(text, context, setting=None):
         return _screen_response(False, {}, {"hate": 0.01})
 
-    async def fake_judge(content, platforms=None, setting=None):
+    async def fake_judge(content, platforms=None, setting=None, content_context=None):
         judged.append(content)
         return _verdict(
             "pirated" in content,
@@ -415,7 +435,7 @@ async def test_a_suspect_screen_is_settled_by_the_judge(monkeypatch):
     async def fake_screen(text, context, setting=None):
         return _screen_response(True, {"harassment": True}, {"harassment": 0.42})
 
-    async def fake_judge(content, platforms=None, setting=None):
+    async def fake_judge(content, platforms=None, setting=None, content_context=None):
         return _verdict(True, "harassment", ["borderline"])
 
     monkeypatch.setattr(fast_screen_module, "invoke_fast_screen_model", fake_screen)
@@ -437,7 +457,7 @@ async def test_a_blocking_screen_refuses_without_calling_the_judge(monkeypatch):
     async def fake_screen(text, context, setting=None):
         return _screen_response(True, {"hate": True}, {"hate": 0.97})
 
-    async def fake_judge(content, platforms=None, setting=None):
+    async def fake_judge(content, platforms=None, setting=None, content_context=None):
         judged.append(content)
         return _verdict(False)
 
@@ -592,7 +612,7 @@ def test_route_media_moderation_gates_every_consumer():
 async def test_moderate_documents_records_the_verdict_on_a_violation(
     monkeypatch, clean_screen_everywhere
 ):
-    async def fake_judge(content, platforms=None, setting=None):
+    async def fake_judge(content, platforms=None, setting=None, content_context=None):
         return _verdict(
             "pirated" in content,
             "pirated material" if "pirated" in content else "",
@@ -625,7 +645,7 @@ async def test_moderate_documents_records_the_verdict_on_a_violation(
 async def test_moderate_documents_respects_the_flag_and_the_skip(
     monkeypatch, clean_screen_everywhere
 ):
-    async def fake_judge(content, platforms=None, setting=None):
+    async def fake_judge(content, platforms=None, setting=None, content_context=None):
         return _verdict(True)
 
     monkeypatch.setattr(moderation, "invoke_moderation_model", fake_judge)
@@ -879,7 +899,7 @@ async def test_refuse_if_banned_skips_the_administrator():
 
 @pytest.mark.asyncio
 async def test_judge_text_discards_a_violation_without_quoted_evidence(monkeypatch):
-    async def fake_model(content, platforms=None, setting=None):
+    async def fake_model(content, platforms=None, setting=None, content_context=None):
         return _verdict(True, "no quotes from the content")
 
     monkeypatch.setattr(moderation, "invoke_moderation_model", fake_model)
@@ -1133,7 +1153,7 @@ async def test_platform_rules_reach_the_judge_and_stay_out_of_violated_clauses(
 
     seen: dict = {}
 
-    async def fake_model(content, platforms=None, setting=None):
+    async def fake_model(content, platforms=None, setting=None, content_context=None):
         seen["platforms"] = platforms
 
         class Verdict:
@@ -1165,7 +1185,7 @@ async def test_the_judge_is_always_called_with_both_arguments(monkeypatch):
 
     calls: list = []
 
-    async def fake_model(content, platforms=None, setting=None):
+    async def fake_model(content, platforms=None, setting=None, content_context=None):
         calls.append((content, platforms))
 
         class Verdict:
@@ -1270,3 +1290,89 @@ def test_a_minecraft_turn_is_moderated_as_gameplay():
         _result_to_screen(abuse, 0.9, GAME_AMBIGUOUS_CATEGORIES)["outcome"]
         == FAST_SCREEN_BLOCK
     )
+
+
+@pytest.mark.asyncio
+async def test_a_violation_the_second_reviewer_does_not_confirm_is_ignored(monkeypatch):
+    """One judge call alone never refuses an upload or bans an account."""
+
+    async def fake_model(content, platforms=None, setting=None, content_context=None):
+        return moderation.TermsAndServicesContentModeration(
+            violation=True,
+            reasoning="The content presents slavery as natural.",
+            violated_clauses=["- Upload or share content that is unlawful, harmful"],
+            supporting_evidence=["some are marked out for subjection"],
+        )
+
+    async def refusing_reviewer(content, reasoning, evidence, platforms=None, setting=None, content_context=None):
+        return moderation.ModerationViolationReview(
+            violation_confirmed=False,
+            reasoning="The content is a chapter of a philosophical work.",
+        )
+
+    monkeypatch.setattr(moderation, "invoke_moderation_model", fake_model)
+    monkeypatch.setattr(moderation, "invoke_moderation_review_model", refusing_reviewer)
+
+    verdict = await judge_text("from the hour of birth, some are marked out for subjection")
+
+    assert verdict["violation"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_second_reviewer_that_fails_is_treated_as_not_confirming(monkeypatch):
+    async def fake_model(content, platforms=None, setting=None, content_context=None):
+        return moderation.TermsAndServicesContentModeration(
+            violation=True,
+            reasoning="A reason.",
+            violated_clauses=[],
+            supporting_evidence=["BAD"],
+        )
+
+    async def broken_reviewer(*arguments, **keyword_arguments):
+        raise RuntimeError("the model is unavailable")
+
+    monkeypatch.setattr(moderation, "invoke_moderation_model", fake_model)
+    monkeypatch.setattr(moderation, "invoke_moderation_review_model", broken_reviewer)
+
+    assert (await judge_text("something BAD"))["violation"] is False
+
+
+@pytest.mark.asyncio
+async def test_the_judge_is_told_what_an_uploaded_document_is(monkeypatch):
+    """The judge reads the subject, the address, and the title and author of the work."""
+    from langchain_core.documents import Document
+
+    received_contexts = []
+
+    async def fake_model(content, platforms=None, setting=None, content_context=None):
+        received_contexts.append(content_context)
+        return moderation.TermsAndServicesContentModeration(violation=False, reasoning="")
+
+    monkeypatch.setattr(moderation, "invoke_moderation_model", fake_model)
+
+    await judge_documents(
+        [
+            Document(
+                page_content="Hence slavery is natural for some.",
+                metadata={
+                    "target_name": "Aristotle",
+                    "source": "https://classics.mit.edu/Aristotle/politics.mb.txt",
+                    "work_title": "Politics",
+                    "work_author_name": "Aristotle",
+                    "translator_name": "Benjamin Jowett",
+                },
+            )
+        ]
+    )
+
+    assert "Subject of the avatar: Aristotle" in received_contexts[0]
+    assert "Title of the work: Politics" in received_contexts[0]
+    assert "Translator of the work: Benjamin Jowett" in received_contexts[0]
+
+
+def test_the_judge_prompt_separates_views_in_a_record_from_violations():
+    prompt = moderation.build_moderation_system_prompt()
+
+    assert "Judge what the CONTENT does, never what opinions the CONTENT holds." in prompt
+    assert "reproduced text is never a violation" in prompt
+    assert "return violation FALSE" in prompt

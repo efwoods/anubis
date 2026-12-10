@@ -56,6 +56,7 @@ from src.anubis.utils.schema import RouteDecision
 from src.anubis.utils.utility import (
     configure_assistant_context,
     extract_user_id_assistant_id,
+    get_message_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -2217,6 +2218,18 @@ async def _run_avatar_deep_agent_turn(
 
     final_message = new_messages[-1]
     intermediate = new_messages[:-1]
+
+    # langchain-openai 1.8 returns the reply of the Responses API as a list of
+    # content blocks, where langchain-openai 1.6 returned one string. Every
+    # reader after this point (the Go Emotions reading, the style features, the
+    # Minecraft cut below, the ``done`` frame, the thread history) expects one
+    # string, and extract_style_features raised TypeError on the list, which
+    # ended every turn mid-stream on the EC2 instance (2026-12-10). The final
+    # message therefore carries the joined text of the content blocks.
+    if isinstance(final_message, AIMessage) and not isinstance(
+        final_message.content, str
+    ):
+        final_message.content = get_message_text(final_message)
 
     # The stream already cut any act_in_minecraft object out of the reply
     # tokens; the saved reply is cut the same way, so the ``done`` frame and the

@@ -176,7 +176,7 @@ def test_the_third_party_block_appears_only_when_a_company_is_named():
 def test_the_judge_is_told_not_to_quote_a_summary_as_a_clause():
     """A ban record and its appeal rest on violated_clauses being real lines."""
     prompt = build_moderation_system_prompt(["twitch"])
-    assert "never copy a rule from THIRD_PARTY_PLATFORM_POLICIES into violated_clauses" in prompt
+    assert "never copy one into violated_clauses" in prompt
 
     fields = content_moderation.TermsAndServicesContentModeration.model_fields
     assert "violated_platform_rules" in fields, (

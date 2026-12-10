@@ -115,6 +115,26 @@ TEXT_ARCHIVE_RULES: Dict[str, Callable[[str], ArchivedWork]] = {
 }
 
 
+def is_work_published_by_registered_text_archive(metadata: dict) -> bool:
+    """Whether the metadata of a document names a work read from a registered text archive.
+
+    True only when the address the document was fetched from is on a host in
+    ``TEXT_ARCHIVE_RULES`` and the archive header named an author, which only
+    ``read_archived_work`` writes. A registered text archive publishes edited
+    editions of historical works, so the views a historical author states in
+    the work (Aristotle on slavery in the Politics) are the published record
+    and not a breach of the terms of service by the person who uploads the
+    work.
+    """
+    if not str(metadata.get("work_author_name") or "").strip():
+        return False
+    try:
+        host = (urlparse(str(metadata.get("source") or "")).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in TEXT_ARCHIVE_RULES
+
+
 def read_archived_work(url: str, text: str) -> ArchivedWork:
     """Apply the rule registered for the host of ``url`` to ``text``.
 
@@ -134,6 +154,7 @@ def read_archived_work(url: str, text: str) -> ArchivedWork:
 __all__ = [
     "ArchivedWork",
     "TEXT_ARCHIVE_RULES",
+    "is_work_published_by_registered_text_archive",
     "parse_internet_classics_archive_text",
     "read_archived_work",
 ]

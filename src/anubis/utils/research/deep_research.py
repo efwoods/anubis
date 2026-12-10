@@ -119,6 +119,10 @@ RESEARCH_FACT_SOURCE = "deep_research"
 
 # Facts whose embeddings score at least this similar are the same claim.
 _CLUSTER_SIMILARITY_THRESHOLD = 0.72
+# Statements embedded per call of the embedding model while clustering.
+_CLUSTER_EMBEDDING_BATCH_SIZE = 128
+# Statements clustered between two checks for cancellation.
+_CLUSTER_YIELD_INTERVAL = 200
 _SOURCE_TEXT_CHARACTER_LIMIT = 12_000
 # How many facts the avatar already holds are carried into the brief and into
 # the clustering. Enough to catch a contradiction, bounded so a well-fed avatar
@@ -441,13 +445,6 @@ async def invoke_structured(
     if isinstance(response, response_format):
         return response
     return response_format.model_validate(response)
-
-
-async def score_similarity(query: str, texts: list[str]) -> list[float]:
-    """Cosine similarity through the store's embedding model. Isolated for tests."""
-    from src.anubis.utils.runtime_handles import async_score_query_against_texts
-
-    return await async_score_query_against_texts(query, texts)
 
 
 # ── scoping ─────────────────────────────────────────────────────────────────
@@ -1166,28 +1163,65 @@ async def research_one_topic(
 # ── verification ────────────────────────────────────────────────────────────
 
 
-async def cluster_facts(
-    facts: list[dict[str, Any]], *, threshold: float = _CLUSTER_SIMILARITY_THRESHOLD
-) -> list[list[dict[str, Any]]]:
-    """Greedy clustering: each fact joins the first cluster whose lead statement is similar enough."""
-    clusters: list[list[dict[str, Any]]] = []
-    for fact in facts:
-        if not clusters:
-            clusters.append([fact])
-            continue
-        leads = [cluster[0]["fact"] for cluster in clusters]
-        try:
-            scores = await score_similarity(fact["fact"], leads)
-        except Exception as scoring_error:  # noqa: BLE001 - without scores every fact is its own cluster
-            logger.warning("Fact clustering scoring failed: %s", scoring_error)
-            scores = []
-        best_index = (
-            max(range(len(scores)), key=lambda index: scores[index]) if scores else None
+async def embed_statements(statements: list[str]) -> list[list[float]]:
+    """One embedding per statement through the embedding model of the store. Isolated for tests."""
+    from src.anubis.utils.runtime_handles import async_encode_texts
+
+    embedded_rows: list[list[float]] = []
+    for batch_start in range(0, len(statements), _CLUSTER_EMBEDDING_BATCH_SIZE):
+        batch = statements[batch_start : batch_start + _CLUSTER_EMBEDDING_BATCH_SIZE]
+        batch_embeddings = await async_encode_texts(batch)
+        embedded_rows.extend(
+            [float(component) for component in row] for row in batch_embeddings
         )
-        if best_index is not None and scores[best_index] >= threshold:
-            clusters[best_index].append(fact)
-        else:
-            clusters.append([fact])
+    return embedded_rows
+
+
+async def cluster_facts(
+    facts: list[dict[str, Any]],
+    *,
+    threshold: float = _CLUSTER_SIMILARITY_THRESHOLD,
+    is_cancelled: Callable[[], bool] = lambda: False,
+) -> list[list[dict[str, Any]]]:
+    """Greedy clustering: each fact joins the cluster whose lead statement is most similar, when similar enough.
+
+    Every statement is embedded exactly once. The research on Aristotle
+    (2026-12-09) extracted 4,293 statements; the earlier clustering embedded
+    every cluster lead again for every statement, about nine million
+    embeddings, and the research never left the verifying stage.
+    """
+    if not facts:
+        return []
+    import numpy
+
+    try:
+        embedded_rows = await embed_statements([fact["fact"] for fact in facts])
+        statement_matrix = numpy.asarray(embedded_rows, dtype=numpy.float32)
+        if statement_matrix.ndim != 2 or statement_matrix.shape[0] != len(facts):
+            raise ValueError("one embedding per statement was expected")
+    except Exception as embedding_error:  # noqa: BLE001 - without embeddings every fact is a cluster of one fact
+        logger.warning("Fact clustering embedding failed: %s", embedding_error)
+        return [[fact] for fact in facts]
+    row_lengths = numpy.linalg.norm(statement_matrix, axis=1, keepdims=True)
+    row_lengths[row_lengths == 0] = 1.0
+    statement_matrix = statement_matrix / row_lengths
+
+    clusters: list[list[dict[str, Any]]] = []
+    lead_matrix = numpy.zeros_like(statement_matrix)
+    for fact_index, fact in enumerate(facts):
+        if fact_index % _CLUSTER_YIELD_INTERVAL == 0:
+            if is_cancelled():
+                break
+            await asyncio.sleep(0)
+        statement_vector = statement_matrix[fact_index]
+        if clusters:
+            scores = lead_matrix[: len(clusters)] @ statement_vector
+            best_index = int(scores.argmax())
+            if float(scores[best_index]) >= threshold:
+                clusters[best_index].append(fact)
+                continue
+        lead_matrix[len(clusters)] = statement_vector
+        clusters.append([fact])
     return clusters
 
 
@@ -1371,6 +1405,44 @@ def partition_verified_facts(
         else:
             to_apply.append(entry)
     return to_apply, to_review
+
+
+def limit_applied_facts(
+    facts_to_apply: list[dict[str, Any]], *, maximum_applied_facts: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Keep at most ``maximum_applied_facts`` facts; return the kept facts and the facts left out.
+
+    Every identity fact is loaded into the system prompt on every turn, so a
+    research run on a heavily documented subject (4,293 statements about
+    Aristotle on 2026-12-09) must not write every statement to identity. A fact
+    that several sources corroborate is kept ahead of a fact stated by a single
+    source, and the single-source facts are taken one topic at a time so that
+    no topic is left out. The order inside a topic is the order of extraction.
+    """
+    if maximum_applied_facts <= 0 or len(facts_to_apply) <= maximum_applied_facts:
+        return list(facts_to_apply), []
+    corroborated_facts = [
+        fact for fact in facts_to_apply if fact.get("status") == "consistent"
+    ]
+    single_source_facts_by_topic: dict[str, list[dict[str, Any]]] = {}
+    for fact in facts_to_apply:
+        if fact.get("status") == "consistent":
+            continue
+        topic = (fact.get("topics") or [""])[0]
+        single_source_facts_by_topic.setdefault(topic, []).append(fact)
+    kept_facts = corroborated_facts[:maximum_applied_facts]
+    topic_queues = list(single_source_facts_by_topic.values())
+    position = 0
+    while len(kept_facts) < maximum_applied_facts and any(topic_queues):
+        topic_queue = topic_queues[position % len(topic_queues)]
+        if topic_queue:
+            kept_facts.append(topic_queue.pop(0))
+        position += 1
+    kept_fact_identities = {id(fact) for fact in kept_facts}
+    facts_left_out = [
+        fact for fact in facts_to_apply if id(fact) not in kept_fact_identities
+    ]
+    return kept_facts, facts_left_out
 
 
 def is_media_source_address(url: str) -> bool:
@@ -1685,9 +1757,29 @@ async def run_deep_research(
         )
 
     emit({"type": "research_progress", "stage": "verifying"})
-    clusters = await cluster_facts(web_facts + existing_facts)
+    clusters = await cluster_facts(
+        web_facts + existing_facts, is_cancelled=is_cancelled
+    )
+    emit(
+        {
+            "type": "research_progress",
+            "stage": "clustered",
+            "facts": len(web_facts) + len(existing_facts),
+            "clusters": len(clusters),
+        }
+    )
+    verification_semaphore = asyncio.Semaphore(max(1, concurrency))
+
+    async def _verify_with_bounded_concurrency(
+        cluster: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        async with verification_semaphore:
+            return await verify_cluster(cluster)
+
     verified = list(
-        await asyncio.gather(*(verify_cluster(cluster) for cluster in clusters))
+        await asyncio.gather(
+            *(_verify_with_bounded_concurrency(cluster) for cluster in clusters)
+        )
     )
     counts = {status: 0 for status in VERIFICATION_STATUSES}
     for entry in verified:
@@ -1700,8 +1792,21 @@ async def run_deep_research(
         return {"cancelled": True}
 
     to_apply, to_review = partition_verified_facts(verified)
+    to_apply, facts_left_out_over_limit = limit_applied_facts(
+        to_apply,
+        maximum_applied_facts=int(
+            getattr(context, "deep_research_maximum_applied_facts", 300) or 0
+        ),
+    )
 
-    emit({"type": "research_progress", "stage": "applying", "facts": len(to_apply)})
+    emit(
+        {
+            "type": "research_progress",
+            "stage": "applying",
+            "facts": len(to_apply),
+            "facts_left_out_over_limit": len(facts_left_out_over_limit),
+        }
+    )
     applied_fact_ids: list[str] = []
     for entry in to_apply:
         document = build_identity_document(
@@ -1792,6 +1897,7 @@ async def run_deep_research(
         "subject_death_year": brief.subject_death_year,
         "disambiguating_phrase": brief.disambiguating_phrase,
         "rejected_sources": rejected_source_urls,
+        "facts_left_out_over_limit": len(facts_left_out_over_limit),
         "open_questions": brief.open_questions,
         "media_source_urls": media_source_urls,
         "bootstrap": bootstrap_summary,

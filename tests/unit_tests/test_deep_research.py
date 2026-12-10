@@ -203,14 +203,36 @@ def test_only_contradictions_wait_for_the_creator():
     assert to_review == [contradiction]
 
 
+def _embedder_grouping_statements_by(statement_key):
+    """A fake embedder: statements with the same key get the same one-hot vector."""
+
+    async def _embed(statements):
+        keys = []
+        for statement in statements:
+            key = statement_key(statement)
+            if key not in keys:
+                keys.append(key)
+        return [
+            [1.0 if keys.index(statement_key(statement)) == position else 0.0
+             for position in range(len(keys))]
+            for statement in statements
+        ]
+
+    return _embed
+
+
+
 @pytest.mark.asyncio
 async def test_similar_statements_cluster_together(monkeypatch):
     """Two wordings of one claim are verified as one cluster, not two facts."""
 
-    async def _score(query, texts):
-        return [0.9 if "1978" in text and "1978" in query else 0.1 for text in texts]
-
-    monkeypatch.setattr(deep_research, "score_similarity", _score)
+    monkeypatch.setattr(
+        deep_research,
+        "embed_statements",
+        _embedder_grouping_statements_by(
+            lambda statement: "1978" if "1978" in statement else statement
+        ),
+    )
 
     clusters = await cluster_facts(
         [
@@ -291,12 +313,12 @@ async def test_research_applies_agreed_facts_and_holds_the_contradiction(monkeyp
 
     monkeypatch.setattr(deep_research, "extract_facts", _extract)
 
-    async def _score(query, texts):
-        # Statements sharing their first four words are the same claim.
-        head = " ".join(query.split()[:4])
-        return [1.0 if text.startswith(head) else 0.0 for text in texts]
+    # Statements sharing their first four words are the same claim.
+    _embed = _embedder_grouping_statements_by(
+        lambda statement: " ".join(statement.split()[:4])
+    )
 
-    monkeypatch.setattr(deep_research, "score_similarity", _score)
+    monkeypatch.setattr(deep_research, "embed_statements", _embed)
 
     async def _verify(response_format, system_prompt, human_text):
         if response_format is deep_research.ResearchReflection:
@@ -410,9 +432,9 @@ async def _install_stonemason_research(monkeypatch, store):
     async def _extract(sources, *, subject, concurrency, topic="", **keyword_arguments):
         return [fact for source in sources for fact in facts_by_source[source.url]]
 
-    async def _score(query, texts):
-        head = " ".join(query.split()[:4])
-        return [1.0 if text.startswith(head) else 0.0 for text in texts]
+    _embed = _embedder_grouping_statements_by(
+        lambda statement: " ".join(statement.split()[:4])
+    )
 
     async def _verify(response_format, system_prompt, human_text):
         if response_format is deep_research.ResearchReflection:
@@ -436,7 +458,7 @@ async def _install_stonemason_research(monkeypatch, store):
     monkeypatch.setattr(deep_research, "build_research_brief", _brief)
     monkeypatch.setattr(deep_research, "write_topic_queries", _queries)
     monkeypatch.setattr(deep_research, "extract_facts", _extract)
-    monkeypatch.setattr(deep_research, "score_similarity", _score)
+    monkeypatch.setattr(deep_research, "embed_statements", _embed)
     monkeypatch.setattr(deep_research, "invoke_structured", _verify)
 
 
@@ -1225,8 +1247,7 @@ async def test_a_run_for_an_ancient_subject_keeps_the_namesake_out(monkeypatch):
             {**_web_fact("I owned the island of Skorpios.", ONASSIS_PAGE), "subject_match": "same_subject"},
         ]
 
-    async def _score(query, texts):
-        return [1.0 if text == query else 0.0 for text in texts]
+    _embed = _embedder_grouping_statements_by(lambda statement: statement)
 
     bootstrap_arguments = {}
 
@@ -1239,7 +1260,7 @@ async def test_a_run_for_an_ancient_subject_keeps_the_namesake_out(monkeypatch):
     monkeypatch.setattr(deep_research, "write_topic_queries", _queries)
     monkeypatch.setattr(deep_research, "extract_facts", _extract)
     monkeypatch.setattr(deep_research, "compress_topic_research", _no_compression)
-    monkeypatch.setattr(deep_research, "score_similarity", _score)
+    monkeypatch.setattr(deep_research, "embed_statements", _embed)
     monkeypatch.setattr(
         "src.anubis.utils.research.asset_bootstrap.run_asset_bootstrap", _bootstrap
     )
@@ -1292,3 +1313,77 @@ async def test_a_run_for_an_ancient_subject_keeps_the_namesake_out(monkeypatch):
     assert ONASSIS_PAGE not in [source.url for source in bootstrap_arguments["sources"]]
     # No recording of the subject can exist, so no media is handed over.
     assert summary["media_source_urls"] == []
+
+
+@pytest.mark.asyncio
+async def test_clustering_embeds_every_statement_exactly_once(monkeypatch):
+    """Clustering cost grows with the number of statements, not with the square."""
+    embedded_statement_batches = []
+    grouping_embedder = _embedder_grouping_statements_by(
+        lambda statement: statement.split()[-1]
+    )
+
+    async def _embed(statements):
+        embedded_statement_batches.append(list(statements))
+        return await grouping_embedder(statements)
+
+    monkeypatch.setattr(deep_research, "embed_statements", _embed)
+    facts = [
+        _web_fact(f"Statement number {index} concerns topic {index % 7}", f"https://{index}")
+        for index in range(300)
+    ]
+
+    clusters = await cluster_facts(facts)
+
+    assert sum(len(batch) for batch in embedded_statement_batches) == 300
+    assert len(clusters) == 7
+    assert sum(len(cluster) for cluster in clusters) == 300
+
+
+@pytest.mark.asyncio
+async def test_clustering_without_embeddings_keeps_every_fact_apart(monkeypatch):
+    """An embedding failure never merges two facts."""
+
+    async def _embed(statements):
+        raise RuntimeError("the embedding model is unavailable")
+
+    monkeypatch.setattr(deep_research, "embed_statements", _embed)
+
+    clusters = await cluster_facts(
+        [_web_fact("I was born in 1978.", "https://a"), _web_fact("I was born in 1978.", "https://b")]
+    )
+
+    assert [len(cluster) for cluster in clusters] == [1, 1]
+
+
+def test_applied_facts_over_the_limit_keep_corroborated_facts_and_every_topic():
+    """A heavily documented subject does not write every statement to identity."""
+    corroborated_fact = {"status": "consistent", "topics": ["Life"], "proposed_fact": "c"}
+    life_facts = [
+        {"status": "unverified", "topics": ["Life"], "proposed_fact": f"life {index}"}
+        for index in range(5)
+    ]
+    work_facts = [
+        {"status": "unverified", "topics": ["Works"], "proposed_fact": f"work {index}"}
+        for index in range(5)
+    ]
+
+    kept_facts, facts_left_out = deep_research.limit_applied_facts(
+        life_facts + work_facts + [corroborated_fact], maximum_applied_facts=5
+    )
+
+    assert kept_facts[0] is corroborated_fact
+    assert [fact["proposed_fact"] for fact in kept_facts[1:]] == [
+        "life 0",
+        "work 0",
+        "life 1",
+        "work 1",
+    ]
+    assert len(facts_left_out) == 6
+
+
+def test_applied_facts_under_the_limit_are_all_kept():
+    facts = [{"status": "unverified", "topics": ["Life"], "proposed_fact": "a"}]
+
+    assert deep_research.limit_applied_facts(facts, maximum_applied_facts=300) == (facts, [])
+    assert deep_research.limit_applied_facts(facts * 5, maximum_applied_facts=0) == (facts * 5, [])

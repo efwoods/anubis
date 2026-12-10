@@ -21,6 +21,22 @@
   "env": ".env",
   "image_distro": "wolfi",
   "http": {
-    "app": "./src/api/webapp.py:app"
+    "app": "./src/api/webapp.py:app",
+    "cors": {
+      "allow_origin_regex": ".*",
+      "allow_credentials": true,
+      "allow_methods": [
+        "*"
+      ],
+      "allow_headers": [
+        "*"
+      ],
+      "expose_headers": [
+        "x-pagination-total",
+        "x-pagination-next",
+        "content-location",
+        "location"
+      ]
+    }
   }
 }

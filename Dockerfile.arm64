@@ -17,7 +17,15 @@ RUN for dep in /deps/*; do \
 
     
 ENV LANGGRAPH_STORE='{"index": {"dims": 640, "embed": "huggingface:microsoft/harrier-oss-v1-270m", "fields": ["document.kwargs.page_content"]}}'
-ENV LANGGRAPH_HTTP='{"app": "/deps/anubis/src/api/webapp.py:app"}'
+# The web application sends every request with credentials, and a browser
+# refuses a credentialed response whose Access-Control-Allow-Origin is "*".
+# langgraph-api 0.11.1 answered with the origin of the request and
+# Access-Control-Allow-Credentials: true by default; langgraph-api 0.20.0
+# answers "*" without credentials by default, which made every request from
+# neuralnexus.site fail in the browser as a NetworkError (2026-12-10). The cors
+# block states the 0.11.1 behaviour explicitly so that the version of the
+# langgraph-api base image no longer decides the CORS headers.
+ENV LANGGRAPH_HTTP='{"app": "/deps/anubis/src/api/webapp.py:app", "cors": {"allow_origin_regex": ".*", "allow_credentials": true, "allow_methods": ["*"], "allow_headers": ["*"], "expose_headers": ["x-pagination-total", "x-pagination-next", "content-location", "location"]}}'
 ENV LANGSERVE_GRAPHS='{"Anubis": "/deps/anubis/src/anubis/graph.py:graph"}'
 
 # -- Ensure user deps didn't inadvertently overwrite langgraph-api --

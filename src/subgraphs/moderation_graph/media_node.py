@@ -39,7 +39,10 @@ MEDIA_MODERATION_CONSUMERS = (
 
 
 def _documents_under_review(state: dict) -> list[Document]:
-    """Every converted document this upload would persist, de-duplicated by identity."""
+    """Every converted document this upload would persist, de-duplicated by identity.
+
+    A work published by a registered text archive is left out; see the comment below.
+    """
     documents: list[Document] = []
     documents += list(state.get("vectorstore_documents_to_be_indexed") or [])
     documents += list(
@@ -50,12 +53,22 @@ def _documents_under_review(state: dict) -> list[Document]:
     )
     documents += list(state.get("documents_to_be_processed_for_adapter_training") or [])
 
+    from src.anubis.utils.web_crawl.text_archives import (
+        is_work_published_by_registered_text_archive,
+    )
+
     seen_identities: set[int] = set()
     unique_documents: list[Document] = []
     for document in documents:
         if id(document) in seen_identities:
             continue
         seen_identities.add(id(document))
+        # A historical work read from a registered text archive is never judged
+        # (Evan, 2026-12-09): the judge refused the Politics, the Parts of
+        # Animals and the History of Animals of Aristotle for the views of an
+        # author who died in 322 BC, and a refusal here also bans the uploader.
+        if is_work_published_by_registered_text_archive(document.metadata or {}):
+            continue
         unique_documents.append(document)
     return unique_documents
 

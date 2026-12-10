@@ -187,3 +187,44 @@ def test_text_from_an_unregistered_host_is_returned_whole():
     archived_work = read_archived_work("https://other.example/work.txt", ARCHIVE_TEXT)
     assert archived_work.metadata() == {}
     assert "Translated by W. D. Ross" in archived_work.body
+
+
+def test_work_from_registered_text_archive_is_not_sent_to_upload_moderation():
+    """A historical work from a registered archive is never judged; any other document is."""
+    from langchain_core.documents import Document
+
+    from src.subgraphs.moderation_graph.media_node import _documents_under_review
+
+    archived_work_document = Document(
+        page_content="Hence slavery is natural for some.",
+        metadata={
+            "source": "https://classics.mit.edu/Aristotle/politics.mb.txt",
+            "work_author_name": "Aristotle",
+        },
+    )
+    same_host_without_archive_header = Document(
+        page_content="A page with no archive header.",
+        metadata={"source": "https://classics.mit.edu/Aristotle/politics.html"},
+    )
+    other_host_claiming_an_author = Document(
+        page_content="A page from an unregistered host.",
+        metadata={
+            "source": "https://example.com/politics.txt",
+            "work_author_name": "Aristotle",
+        },
+    )
+
+    documents_under_review = _documents_under_review(
+        {
+            "vectorstore_documents_to_be_indexed": [
+                archived_work_document,
+                same_host_without_archive_header,
+                other_host_claiming_an_author,
+            ]
+        }
+    )
+
+    assert documents_under_review == [
+        same_host_without_archive_header,
+        other_host_claiming_an_author,
+    ]

@@ -22,7 +22,9 @@ set -euo pipefail
 : "${ADMINISTRATOR_ADDRESS:?Set ADMINISTRATOR_ADDRESS to the public IPv4 address that will scp to the instance}"
 
 region=us-east-1
-instance_name=anubis
+# INSTANCE_NAME names an existing EC2 instance to adopt when the Name tag of
+# the existing EC2 instance is not "anubis" (an EC2 instance made by hand).
+instance_name=${INSTANCE_NAME:-anubis}
 instance_type=t3.medium
 volume_size_gibibytes=80
 key_pair_name=aws-key-anubis

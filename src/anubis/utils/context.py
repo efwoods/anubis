@@ -1703,7 +1703,14 @@ class GlobalContext:
     deep_research_concurrency: int = field(
         default=4,
         metadata={
-            "description": "Concurrent page reads and fact-extraction calls per researcher. Env DEEP_RESEARCH_CONCURRENCY."
+            "description": "Concurrent page reads and fact-extraction calls per researcher, and concurrent verification calls over the clusters of statements. Env DEEP_RESEARCH_CONCURRENCY."
+        },
+    )
+
+    deep_research_maximum_applied_facts: int = field(
+        default=300,
+        metadata={
+            "description": "Most facts one Deep Research run writes to the identity of the avatar. Every identity fact is loaded into the system prompt on every turn. Facts corroborated by several sources are kept first, then single-source facts one topic at a time; the number of facts left out is reported on the research job as facts_left_out_over_limit. 0 removes the limit. Env DEEP_RESEARCH_MAXIMUM_APPLIED_FACTS."
         },
     )
 

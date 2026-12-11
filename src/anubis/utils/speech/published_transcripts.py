@@ -114,26 +114,141 @@ def parse_lex_fridman_transcript_page(
     return segments
 
 
+@dataclass(frozen=True)
+class PublishedEpisode:
+    """One episode a publisher lists, with the transcript page when one exists.
+
+    ``listing_position`` is the place of the episode on the index page, where
+    position 0 is the newest episode; ``None`` marks an episode found only in
+    the sitemap of the publisher, whose age the index page does not state.
+    """
+
+    video_id: str | None
+    title: str
+    guest_name: str
+    transcript_url: str | None
+    listing_position: int | None
+
+
+# The lexfridman.com index lists every episode twice: the newest episodes as
+# thumbnail cards (``div.guest``, 104 cards on 2026-12-11) and the complete
+# archive as text rows (``div.episode-item``, 505 rows, 126 with a transcript).
+# Reading only the thumbnail cards misses every transcript older than the
+# newest 104 episodes, so both listings are read.
+_LEX_FRIDMAN_EPISODE_LISTINGS = (
+    ("div.episode-item", ".episode-title", ".ep-person"),
+    ("div.guest", ".vid-title", ".vid-person"),
+)
+
+
+def list_lex_fridman_transcript_episodes(index_html: str) -> List[PublishedEpisode]:
+    """List every episode on the lexfridman.com index, newest episode first.
+
+    Each episode appears once, keyed by YouTube video id; an episode with no
+    published transcript is listed with ``transcript_url`` ``None``.
+    """
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(index_html, "html.parser")
+    episodes_by_video_id: Dict[str, PublishedEpisode] = {}
+    for listing_selector, title_selector, guest_selector in _LEX_FRIDMAN_EPISODE_LISTINGS:
+        for episode_element in soup.select(listing_selector):
+            links = episode_element.find_all("a", href=True)
+            video_id = next(
+                (
+                    youtube_video_id(link["href"])
+                    for link in links
+                    if youtube_video_id(link["href"])
+                ),
+                None,
+            )
+            if not video_id:
+                continue
+            transcript_url = next(
+                (
+                    str(link["href"]).strip()
+                    for link in links
+                    if link.get_text(strip=True).lower() == "transcript"
+                ),
+                None,
+            )
+            listed_episode = episodes_by_video_id.get(video_id)
+            if listed_episode is not None:
+                if listed_episode.transcript_url is None and transcript_url:
+                    episodes_by_video_id[video_id] = PublishedEpisode(
+                        video_id=video_id,
+                        title=listed_episode.title,
+                        guest_name=listed_episode.guest_name,
+                        transcript_url=transcript_url,
+                        listing_position=listed_episode.listing_position,
+                    )
+                continue
+            title_element = episode_element.select_one(title_selector)
+            guest_element = episode_element.select_one(guest_selector)
+            episodes_by_video_id[video_id] = PublishedEpisode(
+                video_id=video_id,
+                title=title_element.get_text(" ", strip=True) if title_element else "",
+                guest_name=guest_element.get_text(" ", strip=True) if guest_element else "",
+                transcript_url=transcript_url,
+                listing_position=len(episodes_by_video_id),
+            )
+    return list(episodes_by_video_id.values())
+
+
+def transcript_urls_in_sitemap(sitemap_xml: str) -> List[str]:
+    """Return every transcript page address a lexfridman.com sitemap names.
+
+    A transcript page address ends in ``-transcript``. The sitemap names
+    transcript pages the index page omits (the solo episodes), so the sitemap
+    is the second listing the corpus build reads.
+    """
+    addresses = re.findall(r"<loc>\s*([^<\s]+-transcript)/?\s*</loc>", sitemap_xml)
+    return sorted(set(addresses))
+
+
+def video_id_of_transcript_page(page_html: str) -> str | None:
+    """Return the YouTube video id most timestamp links of a transcript page name.
+
+    A transcript page found through the sitemap arrives with no video id, and
+    ``parse_lex_fridman_transcript_page`` keeps only the segments of one named
+    video id, so the video id is read off the page first.
+    """
+    from collections import Counter
+
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(page_html, "html.parser")
+    video_id_counts = Counter(
+        video_id
+        for link_element in soup.select("div.ts-segment .ts-timestamp a")
+        if (video_id := youtube_video_id(link_element.get("href") or ""))
+    )
+    if not video_id_counts:
+        return None
+    return video_id_counts.most_common(1)[0][0]
+
+
+def title_of_transcript_page(page_html: str) -> str:
+    """Return the title of a transcript page, without the site name suffix."""
+    from bs4 import BeautifulSoup
+
+    title_element = BeautifulSoup(page_html, "html.parser").find("title")
+    title = title_element.get_text(" ", strip=True) if title_element else ""
+    return re.sub(r"\s*[-|]\s*Lex Fridman\s*$", "", title).strip()
+
+
 def lex_fridman_transcript_url_for_video(
     index_html: str, *, video_id: str
 ) -> str | None:
     """Find the transcript page for ``video_id`` on the lexfridman.com index.
 
-    The index lists every episode as a ``div.guest`` holding a link to the
-    YouTube video and, when a transcript is published, a link whose text is
-    "Transcript".
+    Both listings of the index page are read (see
+    ``list_lex_fridman_transcript_episodes``), so a transcript of an episode
+    older than the newest thumbnail cards is found as well.
     """
-    from bs4 import BeautifulSoup
-
-    soup = BeautifulSoup(index_html, "html.parser")
-    for episode_element in soup.select("div.guest"):
-        links = episode_element.find_all("a", href=True)
-        if not any(youtube_video_id(link["href"]) == video_id for link in links):
-            continue
-        for link in links:
-            if link.get_text(strip=True).lower() == "transcript":
-                return str(link["href"])
-        return None
+    for episode in list_lex_fridman_transcript_episodes(index_html):
+        if episode.video_id == video_id:
+            return episode.transcript_url
     return None
 
 

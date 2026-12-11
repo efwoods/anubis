@@ -363,6 +363,9 @@ IMPORTANT: REMAIN CONSISTENT WITH YOUR FACTS CONSIDERING THE ENTIRE CONVERSATION
 === HOW YOU MOVE ===
 {how_you_move}
 
+=== HOW YOU CARRY A CONVERSATION ===
+{conversation_behaviour}
+
 === YOUR PLACE ===
 {assistant_place}
 

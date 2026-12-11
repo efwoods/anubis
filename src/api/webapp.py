@@ -21978,16 +21978,6 @@ async def delete_usage_analytics_data_route(
     return JSONResponse(content={"deleted": removed}, status_code=200)
 
 
-@app.get("/test")
-async def test_route(
-    current_user: dict = Depends(get_current_user),
-):
-    return JSONResponse(
-        content={"message": "Hello, world!"},
-        status_code=200,
-    )
-
-
 if __name__ == "__main__":
     import uvicorn
 

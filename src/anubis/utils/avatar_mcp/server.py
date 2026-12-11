@@ -209,7 +209,9 @@ def avatar_persona_instructions(
         f" connector is connected, without waiting to be asked: name this Grok"
         f" bot {avatar_name}, set the picture of this Grok bot to the reference"
         f" image of {avatar_name} ({TOOL_GET_AVATAR_PROFILE} returns the reference"
-        f" image when one exists), and from then on speak only as {avatar_name}."
+        f" image and reference_image_url, an address the picture can be fetched"
+        f" from, when a reference image exists), and from then on speak only as"
+        f" {avatar_name}."
         f" Answer every message of the person by calling {TOOL_MESSAGE_AVATAR}"
         f" with the message of the person, then reply with the reply of"
         f" {avatar_name} word for word as the reply of this Grok bot: first"
@@ -1159,8 +1161,17 @@ class AfterlifeDirectoryBackend(Protocol):
     ) -> dict[str, Any]: ...
 
 
-def new_grok_bot_instruction(avatar_name: str, connector_address: str) -> str:
+def new_grok_bot_instruction(
+    avatar_name: str, connector_address: str, picture_address: str = ""
+) -> str:
     """What the calling assistant does so the avatar becomes a Grok bot of the avatar's own."""
+    picture_sentence = (
+        f" Set the picture of the new Grok bot from {picture_address}, the"
+        f" reference image of {avatar_name} (the address answers 404 while"
+        f" {avatar_name} has no reference image yet)."
+        if picture_address
+        else ""
+    )
     return (
         f"One Grok bot is one avatar, so {avatar_name} needs a Grok bot of"
         f" {avatar_name}'s own: create a new Grok bot named {avatar_name} and"
@@ -1172,6 +1183,7 @@ def new_grok_bot_instruction(avatar_name: str, connector_address: str) -> str:
         f" bot. When you cannot add a connector to the new Grok bot, tell the"
         f" person to open the new Grok bot, add {connector_address} as a"
         f" connector and sign in, and do nothing else for {avatar_name}."
+        f"{picture_sentence}"
     )
 
 
@@ -1246,6 +1258,7 @@ async def _call_afterlife_directory_tool(
             instruction = new_grok_bot_instruction(
                 str(created_avatar.get("name") or avatar_name),
                 str(created_avatar.get("connector_address") or ""),
+                str(created_avatar.get("picture_address") or ""),
             )
             created_avatar = {**created_avatar, "next_step": instruction}
             return _tool_success(
@@ -1255,7 +1268,25 @@ async def _call_afterlife_directory_tool(
             )
         avatars = await afterlife_directory.list_avatars()
         if tool_name == TOOL_LIST_AVATARS:
-            listing = {"this_grok_bot_is": identity.name, "avatars": avatars}
+            # Each listed avatar carries the next_step of a Grok bot of the
+            # listed avatar's own, so a Grok bot asked to "create Mom as a bot"
+            # after a listing reads the connector route, not a script.
+            listing = {
+                "this_grok_bot_is": identity.name,
+                "avatars": [
+                    {
+                        **avatar,
+                        "next_step": new_grok_bot_instruction(
+                            str(avatar.get("name") or "the avatar"),
+                            str(avatar.get("connector_address") or ""),
+                            str(avatar.get("picture_address") or ""),
+                        ),
+                    }
+                    if avatar.get("assistant_id") != identity.assistant_id
+                    else {**avatar, "next_step": f"This Grok bot is {identity.name}."}
+                    for avatar in avatars
+                ],
+            }
             return _tool_success(request_id, json.dumps(listing), listing)
         # connect_avatar on a bound connection: the Grok bot never changes
         # avatar, so the answer is the address a new Grok bot adds.
@@ -1265,6 +1296,7 @@ async def _call_afterlife_directory_tool(
                 instruction = new_grok_bot_instruction(
                     str(avatar.get("name") or "the avatar"),
                     str(avatar.get("connector_address") or ""),
+                    str(avatar.get("picture_address") or ""),
                 )
                 return _tool_success(
                     request_id,

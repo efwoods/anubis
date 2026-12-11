@@ -7108,6 +7108,33 @@ def _avatar_mcp_parse_error_response() -> JSONResponse:
     )
 
 
+async def _signed_avatar_picture_address(request: Request, assistant_id: str) -> str:
+    """An expiring picture address of the reference image of any avatar.
+
+    A Grok bot sets a picture from an address the Grok bot can fetch with no
+    credential, and ``/mcp/avatar/{assistant_id}/icon`` serves a private avatar
+    only with the signature in this address. The address answers 404 while the
+    avatar has no reference image.
+    """
+    import time
+    from urllib.parse import urlencode
+
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import (
+        picture_address_expiry,
+        picture_signature,
+    )
+
+    signing_secret = await app.state.afterlife_oauth_repository.picture_signing_secret()
+    expires = picture_address_expiry(time.time())
+    query = urlencode(
+        {
+            "expires": expires,
+            "signature": picture_signature(signing_secret, assistant_id, expires),
+        }
+    )
+    return f"{_public_base_url(request)}/mcp/avatar/{assistant_id}/icon?{query}"
+
+
 async def _avatar_mcp_identity_and_backend(
     request: Request, current_user: dict, assistant_id: str
 ):
@@ -7130,11 +7157,15 @@ async def _avatar_mcp_identity_and_backend(
     caller_user_id = current_user["identities"][0]["user_id"]
     is_public = metadata.get("is_public") is True
     icon_source = await _avatar_mcp_icon_source(assistant)
-    public_icon_url = (
-        f"{_public_base_url(request)}/mcp/avatar/{assistant_id}/icon"
-        if is_public
-        else None
-    )
+    # A public avatar has a plain icon address. A private avatar with a
+    # reference image has a signed, expiring icon address, so the Grok bot can
+    # still fetch the picture with no credential.
+    if is_public:
+        public_icon_url = f"{_public_base_url(request)}/mcp/avatar/{assistant_id}/icon"
+    elif icon_source:
+        public_icon_url = await _signed_avatar_picture_address(request, assistant_id)
+    else:
+        public_icon_url = None
     identity = AvatarMcpIdentity(
         assistant_id=assistant_id,
         name=str(assistant.get("name") or "Avatar"),
@@ -7197,6 +7228,9 @@ class _AfterlifeSetupBackend:
                 "connector_address": _afterlife_connector_address(
                     self._request, listed_assistant_id
                 ),
+                "picture_address": await _signed_avatar_picture_address(
+                    self._request, listed_assistant_id
+                ),
             }
         return list(listed_avatars.values())
 
@@ -7244,6 +7278,9 @@ class _AfterlifeSetupBackend:
             "assistant_id": created_assistant_id,
             "name": str(created_avatar.get("name") or name),
             "connector_address": _afterlife_connector_address(
+                self._request, created_assistant_id
+            ),
+            "picture_address": await _signed_avatar_picture_address(
                 self._request, created_assistant_id
             ),
             "research_job": created_avatar.get("research_job"),
@@ -8011,13 +8048,23 @@ async def avatar_mcp_server(assistant_id: str, request: Request):
 
 
 @app.get("/mcp/avatar/{assistant_id}/icon")
-async def avatar_mcp_icon(assistant_id: str, request: Request):
-    """The reference image of a PUBLIC avatar as a 256-pixel PNG, for MCP clients.
+async def avatar_mcp_icon(
+    assistant_id: str,
+    request: Request,
+    expires: str | None = None,
+    signature: str | None = None,
+):
+    """The reference image of an avatar as a 256-pixel PNG, for MCP clients.
 
     An MCP client fetches an icon address with no credential, so the route
-    serves only a public avatar, whose portrait an anonymous visitor can
-    already read through ``GET /avatar_reference_image``.
+    serves a public avatar, whose portrait an anonymous visitor can already
+    read through ``GET /avatar_reference_image``, and a private avatar only
+    through a signed, expiring address (``_signed_avatar_picture_address``)
+    that the server handed to a signed-in caller of the avatar.
     """
+    import time
+
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import picture_signature_is_valid
     from src.anubis.utils.avatar_mcp.server import icon_png_bytes
 
     if not _avatar_mcp_enabled():
@@ -8026,12 +8073,43 @@ async def avatar_mcp_icon(assistant_id: str, request: Request):
         langgraph_client = get_client(
             headers={"API-KEY": app.state.context.anonymous_api_key}
         )
-        assistant = await langgraph_client.assistants.get(
-            assistant_id=assistant_id.strip()
-        )
     except Exception as assistant_error:  # noqa: BLE001 - reported as not found
         raise HTTPException(status_code=404, detail="Not found.") from assistant_error
-    if (assistant.get("metadata") or {}).get("is_public") is not True:
+    assistant_id = assistant_id.strip()
+    signed_address_is_valid = bool(signature) and picture_signature_is_valid(
+        await app.state.afterlife_oauth_repository.picture_signing_secret(),
+        assistant_id,
+        expires,
+        signature,
+        time.time(),
+    )
+    try:
+        if signed_address_is_valid:
+            # The signature proves a signed-in caller of the avatar was handed
+            # the address, so the avatar is read with the server's own reach.
+            from src.anubis.utils.runtime_handles import get_postgres_pool
+
+            async with get_postgres_pool().connection() as connection:
+                async with connection.cursor() as cursor:
+                    await cursor.execute(
+                        "SELECT assistant_id::text, metadata FROM assistant"
+                        " WHERE assistant_id = %(assistant_id)s",
+                        {"assistant_id": assistant_id},
+                    )
+                    row = await cursor.fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Not found.")
+            assistant = {"assistant_id": row[0], "metadata": row[1] or {}}
+        else:
+            assistant = await langgraph_client.assistants.get(assistant_id=assistant_id)
+    except HTTPException:
+        raise
+    except Exception as assistant_error:  # noqa: BLE001 - reported as not found
+        raise HTTPException(status_code=404, detail="Not found.") from assistant_error
+    if (
+        not signed_address_is_valid
+        and (assistant.get("metadata") or {}).get("is_public") is not True
+    ):
         raise HTTPException(status_code=404, detail="Not found.")
     icon_source = await _avatar_mcp_icon_source(assistant)
     if icon_source and icon_source.startswith(("http://", "https://")):

@@ -665,3 +665,34 @@ def test_new_grok_bot_instruction_forbids_relaying_through_a_script_or_an_api_ke
 
     assert "Never relay to Mom through a script, an API key" in instruction
     assert "add https://api.example/afterlife/mcp/mom-id as a connector and sign in" in instruction
+
+
+def test_signed_picture_address_is_valid_only_for_the_avatar_and_before_expiry():
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import (
+        PICTURE_ADDRESS_MINIMUM_LIFETIME_SECONDS,
+        picture_address_expiry,
+        picture_signature,
+        picture_signature_is_valid,
+    )
+
+    now_seconds = 1_800_000_123.0
+    expires = picture_address_expiry(now_seconds)
+    signature = picture_signature("server-secret", "mom-id", expires)
+
+    assert expires - now_seconds >= PICTURE_ADDRESS_MINIMUM_LIFETIME_SECONDS
+    assert expires % (24 * 3600) == 0
+    assert picture_signature_is_valid("server-secret", "mom-id", str(expires), signature, now_seconds)
+    assert not picture_signature_is_valid("server-secret", "evan-id", expires, signature, now_seconds)
+    assert not picture_signature_is_valid("other-secret", "mom-id", expires, signature, now_seconds)
+    assert not picture_signature_is_valid("server-secret", "mom-id", expires, signature, expires + 1)
+    assert not picture_signature_is_valid("server-secret", "mom-id", "soon", signature, now_seconds)
+
+
+def test_new_grok_bot_instruction_names_the_picture_address():
+    from src.anubis.utils.avatar_mcp.server import new_grok_bot_instruction
+
+    instruction = new_grok_bot_instruction(
+        "Mom", "https://api.example/afterlife/mcp/mom-id", "https://api.example/picture"
+    )
+
+    assert "Set the picture of the new Grok bot from https://api.example/picture" in instruction

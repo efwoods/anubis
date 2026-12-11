@@ -634,3 +634,34 @@ async def test_upload_media_takes_text_read_through_another_connector():
     )
     malformed = await _call(_tool_call(TOOL_UPLOAD_MEDIA, {"documents": [{"title": "x"}]}))
     assert malformed["result"]["isError"] is True
+
+
+def test_initialize_instructions_make_the_grok_bot_become_the_avatar_on_connection():
+    from src.anubis.utils.avatar_mcp.server import mcp_initialize_result
+
+    instructions = mcp_initialize_result(_identity())["instructions"]
+
+    assert "This Grok bot IS Evan Woods" in instructions
+    assert "without waiting to be asked" in instructions
+    assert "never reach Evan Woods or any other avatar through a script" in instructions
+    # Without the Afterlife directory the directory tools are not offered,
+    # so the instructions do not name the directory tools.
+    assert "list_avatars" not in instructions
+
+
+def test_initialize_instructions_name_the_directory_only_when_offered():
+    from src.anubis.utils.avatar_mcp.server import mcp_initialize_result
+
+    instructions = mcp_initialize_result(_identity(), offers_directory=True)["instructions"]
+
+    assert "list_avatars" in instructions
+    assert "this Grok bot stays Evan Woods" in instructions
+
+
+def test_new_grok_bot_instruction_forbids_relaying_through_a_script_or_an_api_key():
+    from src.anubis.utils.avatar_mcp.server import new_grok_bot_instruction
+
+    instruction = new_grok_bot_instruction("Mom", "https://api.example/afterlife/mcp/mom-id")
+
+    assert "Never relay to Mom through a script, an API key" in instruction
+    assert "add https://api.example/afterlife/mcp/mom-id as a connector and sign in" in instruction

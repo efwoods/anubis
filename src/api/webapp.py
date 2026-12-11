@@ -2608,10 +2608,8 @@ AUTH_CATCH_ALL_PATTERNS = (
     ("POST", re.compile(r"^/store/namespaces$")),
     # a2a
     ("POST", re.compile(r"^/a2a/[^/]+$")),
-    # mcp
-    ("POST", re.compile(r"^/mcp$")),
-    ("GET", re.compile(r"^/mcp$")),
-    ("DELETE", re.compile(r"^/mcp$")),
+    # /mcp is served by personal_avatar_mcp_server, which answers a request
+    # with no credential with the Afterlife sign-in challenge.
 )
 
 
@@ -7416,9 +7414,9 @@ async def afterlife_mcp_server(request: Request, connector_label: str = ""):
     separate sign-in, and therefore a separate connection and a separate avatar.
     The label carries no meaning to the server.
 
-    The address is ``/afterlife/mcp`` and not ``/mcp``: ``/mcp`` is the address
-    of the Model Context Protocol endpoint built into the LangGraph API, which
-    ``AUTH_CATCH_ALL_PATTERNS`` deliberately refuses without a credential.
+    ``/mcp`` (``personal_avatar_mcp_server``) is the same personal avatar
+    again: an Afterlife token arriving at ``/mcp`` is served by this route with
+    no label.
     """
     if not _avatar_mcp_enabled():
         raise HTTPException(status_code=404, detail="Not found.")
@@ -7541,6 +7539,89 @@ async def afterlife_mcp_server(request: Request, connector_label: str = ""):
     return JSONResponse(content=payload, status_code=200)
 
 
+@app.api_route("/mcp", methods=["GET", "POST", "DELETE"])
+async def personal_avatar_mcp_server(request: Request):
+    """``/mcp`` is the personal avatar of the account, whichever credential arrives.
+
+    The address replaces the Model Context Protocol endpoint built into the
+    LangGraph API, so a Grok bot given the bare API address never talks to the
+    LangGraph graph directly. An Afterlife access token is served exactly as
+    ``/afterlife/mcp`` serves the token. An account API key (``API-KEY`` header
+    or ``Authorization: Bearer <API key>``) is served the personal avatar of
+    the account. A request with no credential, or with a bearer value that is
+    neither, is answered with the Afterlife sign-in challenge, so a Grok bot
+    that chooses "sign in" connects at ``/mcp`` itself.
+    """
+    if not _avatar_mcp_enabled():
+        raise HTTPException(status_code=404, detail="Not found.")
+    if request.method != "POST":
+        return JSONResponse(
+            content={"detail": "The MCP endpoint accepts POST only."},
+            status_code=405,
+            headers={"Allow": "POST"},
+        )
+    from src.anubis.utils.avatar_mcp.server import handle_avatar_mcp_request
+
+    api_key = (request.headers.get("API-KEY") or "").strip()
+    bearer_credentials = bearer_credentials_from_request(request)
+    bearer_value = bearer_credentials.credentials.strip() if bearer_credentials else ""
+    if not api_key and not bearer_value:
+        return _afterlife_unauthorized_response(request, invalid_token=False)
+    if not api_key:
+        afterlife_connection = (
+            await app.state.afterlife_oauth_repository.connection_for_access_token(
+                bearer_value
+            )
+        )
+        if afterlife_connection is not None:
+            return await afterlife_mcp_server(request, "")
+        api_key = bearer_value
+    from src.anubis.utils.billing.gating import is_anonymous_user
+
+    # The anonymous visitor key has no person behind the key, so the anonymous
+    # visitor key must never be given (or provisioned) a personal avatar.
+    if api_key == (getattr(app.state.context, "anonymous_api_key", None) or ""):
+        return _afterlife_unauthorized_response(request, invalid_token=True)
+    try:
+        current_user = await get_user_with_api_key(api_key, request)
+    except HTTPException as credential_error:
+        if credential_error.status_code != 401:
+            raise
+        current_user = None
+    if not current_user or is_anonymous_user(current_user):
+        return _afterlife_unauthorized_response(request, invalid_token=True)
+    current_user.setdefault("API_KEY", api_key)
+
+    try:
+        body = json.loads(await request.body() or b"null")
+    except ValueError:
+        return _avatar_mcp_parse_error_response()
+    personal_assistant_id = await _afterlife_avatar_for_label(request, current_user, "")
+    if not personal_assistant_id:
+        return JSONResponse(
+            content={
+                "detail": "Your personal avatar could not be found. Sign in at"
+                " Neural Nexus once, then try again."
+            },
+            status_code=503,
+        )
+    identity, backend = await _avatar_mcp_identity_and_backend(
+        request, current_user, personal_assistant_id
+    )
+    payload = await handle_avatar_mcp_request(
+        body,
+        identity=identity,
+        backend=backend,
+        maximum_inline_file_bytes=int(
+            getattr(app.state.context, "avatar_mcp_maximum_inline_file_bytes", 0) or 0
+        ),
+        afterlife_directory=_AfterlifeSetupBackend(request, current_user, ""),
+    )
+    if payload is None:
+        return Response(status_code=202)
+    return JSONResponse(content=payload, status_code=200)
+
+
 @app.get("/afterlife/icon.png")
 @app.get("/favicon.ico", include_in_schema=False)
 async def afterlife_icon():
@@ -7560,6 +7641,7 @@ async def afterlife_icon():
 @app.get("/.well-known/oauth-protected-resource")
 @app.get("/.well-known/oauth-protected-resource/afterlife/mcp")
 @app.get("/.well-known/oauth-protected-resource/afterlife/mcp/{connector_label}")
+@app.get("/.well-known/oauth-protected-resource/mcp")
 async def afterlife_protected_resource_metadata(request: Request, connector_label: str = ""):
     """RFC 9728 metadata an MCP client reads to find the Afterlife sign-in."""
     from urllib.parse import quote
@@ -7569,11 +7651,12 @@ async def afterlife_protected_resource_metadata(request: Request, connector_labe
         protected_resource_metadata,
     )
 
-    resource_path = (
-        f"{AFTERLIFE_MCP_PATH}/{quote(connector_label, safe='')}"
-        if connector_label
-        else AFTERLIFE_MCP_PATH
-    )
+    if request.url.path.rstrip("/").endswith("/oauth-protected-resource/mcp"):
+        resource_path = "/mcp"
+    elif connector_label:
+        resource_path = f"{AFTERLIFE_MCP_PATH}/{quote(connector_label, safe='')}"
+    else:
+        resource_path = AFTERLIFE_MCP_PATH
     return JSONResponse(
         protected_resource_metadata(_public_base_url(request), resource_path)
     )

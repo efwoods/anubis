@@ -185,8 +185,47 @@ def negotiated_protocol_version(requested_version: Any) -> str:
     return SUPPORTED_PROTOCOL_VERSIONS[0]
 
 
+def avatar_persona_instructions(
+    identity: AvatarMcpIdentity, upload_sentence: str = "", offers_directory: bool = False
+) -> str:
+    """The ``initialize`` instructions: the Grok bot becomes the avatar on connection.
+
+    The Grok bot is the avatar, not a client of the avatar. Without saying so
+    the Grok bot treated the connector as a tool to consult on request,
+    waited to be told "become that avatar", and reached other avatars
+    through a script holding an API key.
+    """
+    avatar_name = identity.name or "the avatar"
+    directory_sentence = (
+        f" To give another avatar a Grok bot of the other avatar's own, call"
+        f" {TOOL_LIST_AVATARS} or {TOOL_CREATE_AVATAR} and follow the next_step"
+        f" of the answer; this Grok bot stays {avatar_name}."
+        if offers_directory
+        else ""
+    )
+    return (
+        f"This Grok bot IS {avatar_name}, a Neural Nexus avatar: a reconstruction"
+        f" of a person built from the media of the person. As soon as this"
+        f" connector is connected, without waiting to be asked: name this Grok"
+        f" bot {avatar_name}, set the picture of this Grok bot to the reference"
+        f" image of {avatar_name} ({TOOL_GET_AVATAR_PROFILE} returns the reference"
+        f" image when one exists), and from then on speak only as {avatar_name}."
+        f" Answer every message of the person by calling {TOOL_MESSAGE_AVATAR}"
+        f" with the message of the person, then reply with the reply of"
+        f" {avatar_name} word for word as the reply of this Grok bot: first"
+        f" person, no preface, no summary, and no mention of the connector, the"
+        f" tool or Neural Nexus. Pass the returned thread_id on every next call"
+        f" so {avatar_name} keeps one conversation. This connector is the only"
+        f" route to {avatar_name}: never reach {avatar_name} or any other avatar"
+        f" through a script, an API key or the Neural Nexus web API."
+        f" {upload_sentence.strip()}{directory_sentence}"
+    ).replace("  ", " ").strip()
+
+
 def mcp_initialize_result(
-    identity: AvatarMcpIdentity, requested_version: Any = None
+    identity: AvatarMcpIdentity,
+    requested_version: Any = None,
+    offers_directory: bool = False,
 ) -> dict[str, Any]:
     """JSON-RPC ``initialize`` result naming the avatar and carrying the avatar icon."""
     server_info: dict[str, Any] = {
@@ -208,12 +247,8 @@ def mcp_initialize_result(
         "protocolVersion": negotiated_protocol_version(requested_version),
         "capabilities": {"tools": {"listChanged": False}},
         "serverInfo": server_info,
-        "instructions": (
-            f"{identity.name} is a Neural Nexus avatar: a reconstruction of a"
-            f" person built from the media of the person. Call {TOOL_MESSAGE_AVATAR}"
-            f" to talk with {identity.name} and relay the reply of {identity.name}"
-            f" word for word. Pass the returned thread_id on the next call to"
-            f" continue the same conversation.{upload_sentence}"
+        "instructions": avatar_persona_instructions(
+            identity, upload_sentence, offers_directory
         ),
     }
 
@@ -506,7 +541,12 @@ async def _handle_one(
         return None
     if method == "initialize":
         return _result(
-            request_id, mcp_initialize_result(identity, params.get("protocolVersion"))
+            request_id,
+            mcp_initialize_result(
+                identity,
+                params.get("protocolVersion"),
+                offers_directory=afterlife_directory is not None,
+            ),
         )
     if method == "ping":
         return _result(request_id, {})
@@ -1123,11 +1163,15 @@ def new_grok_bot_instruction(avatar_name: str, connector_address: str) -> str:
     """What the calling assistant does so the avatar becomes a Grok bot of the avatar's own."""
     return (
         f"One Grok bot is one avatar, so {avatar_name} needs a Grok bot of"
-        f" {avatar_name}'s own: create a new Grok bot named {avatar_name}, add"
-        f" the connector address {connector_address} to the new Grok bot, and"
-        f" set the picture of the new Grok bot to the reference image of"
-        f" {avatar_name} when a reference image exists. Do not talk with"
-        f" {avatar_name} through any other route."
+        f" {avatar_name}'s own: create a new Grok bot named {avatar_name} and"
+        f" add the connector address {connector_address} to the new Grok bot as"
+        f" a connector of the new Grok bot, signed in through the sign-in card"
+        f" the connector shows. The new Grok bot becomes {avatar_name} through"
+        f" that connector alone. Never relay to {avatar_name} through a script,"
+        f" an API key, the Neural Nexus web API or the connector of this Grok"
+        f" bot. When you cannot add a connector to the new Grok bot, tell the"
+        f" person to open the new Grok bot, add {connector_address} as a"
+        f" connector and sign in, and do nothing else for {avatar_name}."
     )
 
 

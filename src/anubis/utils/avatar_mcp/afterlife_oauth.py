@@ -102,8 +102,52 @@ CREATE TABLE IF NOT EXISTS afterlife_browser_sessions (
     account_user_id TEXT NOT NULL,
     email TEXT NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL
+);
+-- Server-held keys created once on first use. The picture key signs the
+-- expiring picture addresses of avatars, so a Grok bot can fetch the
+-- reference image of a private avatar without a credential.
+CREATE TABLE IF NOT EXISTS afterlife_signing_keys (
+    key_name TEXT PRIMARY KEY,
+    secret TEXT NOT NULL
 )
 """
+
+PICTURE_SIGNING_KEY_NAME = "avatar_picture"
+# A picture address stays valid for at least PICTURE_ADDRESS_MINIMUM_LIFETIME_SECONDS
+# and changes once a day, so a Grok bot that stores the address keeps a
+# working picture address for a week.
+PICTURE_ADDRESS_MINIMUM_LIFETIME_SECONDS = 7 * 24 * 3600
+_SECONDS_PER_DAY = 24 * 3600
+
+
+def picture_signature(signing_secret: str, assistant_id: str, expires: int) -> str:
+    """HMAC-SHA256 over the avatar identifier and the expiry of a picture address."""
+    return hmac.new(
+        signing_secret.encode("utf-8"),
+        f"{assistant_id}.{expires}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def picture_address_expiry(now_seconds: float) -> int:
+    """The expiry of a picture address minted at ``now_seconds``: a day boundary."""
+    earliest_expiry = int(now_seconds) + PICTURE_ADDRESS_MINIMUM_LIFETIME_SECONDS
+    return earliest_expiry - earliest_expiry % _SECONDS_PER_DAY + _SECONDS_PER_DAY
+
+
+def picture_signature_is_valid(
+    signing_secret: str, assistant_id: str, expires: Any, signature: Any, now_seconds: float
+) -> bool:
+    """Whether a picture address is signed by the server and not expired."""
+    try:
+        expiry = int(expires)
+    except (TypeError, ValueError):
+        return False
+    if expiry <= now_seconds or not isinstance(signature, str):
+        return False
+    return hmac.compare_digest(
+        picture_signature(signing_secret, assistant_id, expiry), signature
+    )
 
 
 def new_secret() -> str:
@@ -303,6 +347,7 @@ class AfterlifeOAuthRepository:
 
     def __init__(self, pool: Any) -> None:
         self._pool = pool
+        self._picture_signing_secret: str | None = None
 
     async def ensure_tables(self) -> None:
         """Create the Afterlife tables if missing. Best effort at startup."""
@@ -323,6 +368,22 @@ class AfterlifeOAuthRepository:
         async with self._pool.connection() as connection:
             async with connection.cursor() as cursor:
                 await cursor.execute(statement, parameters)
+
+    async def picture_signing_secret(self) -> str:
+        """The key that signs picture addresses, created on first use and then cached."""
+        if self._picture_signing_secret:
+            return self._picture_signing_secret
+        await self._execute(
+            "INSERT INTO afterlife_signing_keys (key_name, secret)"
+            " VALUES (%(key_name)s, %(secret)s) ON CONFLICT (key_name) DO NOTHING",
+            {"key_name": PICTURE_SIGNING_KEY_NAME, "secret": new_secret()},
+        )
+        row = await self._fetch_one(
+            "SELECT secret FROM afterlife_signing_keys WHERE key_name = %(key_name)s",
+            {"key_name": PICTURE_SIGNING_KEY_NAME},
+        )
+        self._picture_signing_secret = str(row[0])
+        return self._picture_signing_secret
 
     # -- clients ------------------------------------------------------------
 

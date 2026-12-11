@@ -664,7 +664,8 @@ def test_new_grok_bot_instruction_forbids_relaying_through_a_script_or_an_api_ke
     instruction = new_grok_bot_instruction("Mom", "https://api.example/afterlife/mcp/mom-id")
 
     assert "Never relay to Mom through a script, an API key" in instruction
-    assert "add https://api.example/afterlife/mcp/mom-id as a connector and sign in" in instruction
+    assert "add https://api.example/afterlife/mcp/mom-id as a connector," in instruction
+    assert "asks for no sign-in and no API key" in instruction
 
 
 def test_signed_picture_address_is_valid_only_for_the_avatar_and_before_expiry():
@@ -696,3 +697,18 @@ def test_new_grok_bot_instruction_names_the_picture_address():
     )
 
     assert "Set the picture of the new Grok bot from https://api.example/picture" in instruction
+
+
+def test_bot_link_credential_is_accepted_only_when_signed_by_the_server():
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import (
+        bot_link_credential,
+        bot_link_identifier,
+    )
+
+    credential = bot_link_credential("server-secret", "link-1")
+
+    assert bot_link_identifier("server-secret", credential) == "link-1"
+    assert bot_link_identifier("other-secret", credential) is None
+    assert bot_link_identifier("server-secret", "link-2." + credential.partition(".")[2]) is None
+    assert bot_link_identifier("server-secret", "link-1") is None
+    assert bot_link_identifier("server-secret", "") is None

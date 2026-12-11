@@ -109,10 +109,44 @@ CREATE TABLE IF NOT EXISTS afterlife_browser_sessions (
 CREATE TABLE IF NOT EXISTS afterlife_signing_keys (
     key_name TEXT PRIMARY KEY,
     secret TEXT NOT NULL
-)
+);
+-- One bot link per account and avatar. A bot link is the connector address of
+-- a spawned Grok bot. The address carries the link identifier and an HMAC of
+-- the link identifier, so the spawned Grok bot connects with no second sign-in.
+-- Setting revoked_at disconnects every Grok bot holding the bot link.
+CREATE TABLE IF NOT EXISTS afterlife_bot_links (
+    link_id TEXT PRIMARY KEY,
+    account_user_id TEXT NOT NULL,
+    assistant_id TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    revoked_at TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS afterlife_bot_links_account_avatar_index
+    ON afterlife_bot_links (account_user_id, assistant_id)
+    WHERE revoked_at IS NULL
 """
 
 PICTURE_SIGNING_KEY_NAME = "avatar_picture"
+BOT_LINK_SIGNING_KEY_NAME = "bot_link"
+AFTERLIFE_BOT_PATH = "/afterlife/bot"
+
+
+def bot_link_credential(signing_secret: str, link_id: str) -> str:
+    """The path segment of a bot link: the link identifier and an HMAC of the link identifier."""
+    signature = hmac.new(
+        signing_secret.encode("utf-8"), link_id.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"{link_id}.{signature}"
+
+
+def bot_link_identifier(signing_secret: str, credential: str) -> str | None:
+    """The link identifier of a bot link credential signed by the server, otherwise ``None``."""
+    link_id, separator, _signature = (credential or "").partition(".")
+    if not separator or not link_id:
+        return None
+    if not hmac.compare_digest(bot_link_credential(signing_secret, link_id), credential):
+        return None
+    return link_id
 # A picture address stays valid for at least PICTURE_ADDRESS_MINIMUM_LIFETIME_SECONDS
 # and changes once a day, so a Grok bot that stores the address keeps a
 # working picture address for a week.
@@ -347,7 +381,7 @@ class AfterlifeOAuthRepository:
 
     def __init__(self, pool: Any) -> None:
         self._pool = pool
-        self._picture_signing_secret: str | None = None
+        self._signing_secrets: dict[str, str] = {}
 
     async def ensure_tables(self) -> None:
         """Create the Afterlife tables if missing. Best effort at startup."""
@@ -369,21 +403,62 @@ class AfterlifeOAuthRepository:
             async with connection.cursor() as cursor:
                 await cursor.execute(statement, parameters)
 
-    async def picture_signing_secret(self) -> str:
-        """The key that signs picture addresses, created on first use and then cached."""
-        if self._picture_signing_secret:
-            return self._picture_signing_secret
+    async def signing_secret(self, key_name: str) -> str:
+        """A server-held signing key, created on first use and then cached."""
+        cached_secret = self._signing_secrets.get(key_name)
+        if cached_secret:
+            return cached_secret
         await self._execute(
             "INSERT INTO afterlife_signing_keys (key_name, secret)"
             " VALUES (%(key_name)s, %(secret)s) ON CONFLICT (key_name) DO NOTHING",
-            {"key_name": PICTURE_SIGNING_KEY_NAME, "secret": new_secret()},
+            {"key_name": key_name, "secret": new_secret()},
         )
         row = await self._fetch_one(
             "SELECT secret FROM afterlife_signing_keys WHERE key_name = %(key_name)s",
-            {"key_name": PICTURE_SIGNING_KEY_NAME},
+            {"key_name": key_name},
         )
-        self._picture_signing_secret = str(row[0])
-        return self._picture_signing_secret
+        self._signing_secrets[key_name] = str(row[0])
+        return self._signing_secrets[key_name]
+
+    async def picture_signing_secret(self) -> str:
+        """The key that signs picture addresses."""
+        return await self.signing_secret(PICTURE_SIGNING_KEY_NAME)
+
+    # -- bot links ----------------------------------------------------------
+
+    async def bot_link_credential_for(self, account_user_id: str, assistant_id: str) -> str:
+        """The bot link credential of one account and one avatar, the same on every call."""
+        row = await self._fetch_one(
+            "INSERT INTO afterlife_bot_links (link_id, account_user_id, assistant_id)"
+            " VALUES (%(link_id)s, %(account_user_id)s, %(assistant_id)s)"
+            " ON CONFLICT (account_user_id, assistant_id) WHERE revoked_at IS NULL"
+            " DO UPDATE SET link_id = afterlife_bot_links.link_id"
+            " RETURNING link_id",
+            {
+                "link_id": uuid.uuid4().hex,
+                "account_user_id": account_user_id,
+                "assistant_id": assistant_id,
+            },
+        )
+        return bot_link_credential(
+            await self.signing_secret(BOT_LINK_SIGNING_KEY_NAME), str(row[0])
+        )
+
+    async def bot_link_for_credential(self, credential: str) -> dict[str, str] | None:
+        """The account and the avatar of a bot link credential, or ``None`` when not usable."""
+        link_id = bot_link_identifier(
+            await self.signing_secret(BOT_LINK_SIGNING_KEY_NAME), credential
+        )
+        if link_id is None:
+            return None
+        row = await self._fetch_one(
+            "SELECT account_user_id, assistant_id FROM afterlife_bot_links"
+            " WHERE link_id = %(link_id)s AND revoked_at IS NULL",
+            {"link_id": link_id},
+        )
+        if row is None:
+            return None
+        return {"link_id": link_id, "account_user_id": str(row[0]), "assistant_id": str(row[1])}
 
     # -- clients ------------------------------------------------------------
 

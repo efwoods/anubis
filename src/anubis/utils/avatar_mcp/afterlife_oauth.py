@@ -83,6 +83,11 @@ CREATE TABLE IF NOT EXISTS afterlife_connections (
     bound_at TIMESTAMPTZ,
     revoked_at TIMESTAMPTZ
 );
+-- The address label the connection was first used at, empty for /afterlife/mcp.
+-- NULL until the first MCP request, after which the connection serves the one
+-- recorded address. No semicolons in the comments of this script because
+-- split_sql_statements splits the script on every semicolon.
+ALTER TABLE afterlife_connections ADD COLUMN IF NOT EXISTS connector_label TEXT;
 CREATE TABLE IF NOT EXISTS afterlife_oauth_tokens (
     token_hash TEXT PRIMARY KEY,
     token_kind TEXT NOT NULL,
@@ -500,7 +505,7 @@ class AfterlifeOAuthRepository:
     async def connection_for_access_token(self, access_token: str) -> dict[str, Any] | None:
         row = await self._fetch_one(
             "SELECT connection.connection_id, connection.account_user_id,"
-            "  connection.assistant_id"
+            "  connection.assistant_id, connection.connector_label"
             " FROM afterlife_oauth_tokens AS token"
             " JOIN afterlife_connections AS connection"
             "  ON connection.connection_id = token.connection_id"
@@ -511,7 +516,12 @@ class AfterlifeOAuthRepository:
         )
         if not row:
             return None
-        return {"connection_id": row[0], "account_user_id": row[1], "assistant_id": row[2]}
+        return {
+            "connection_id": row[0],
+            "account_user_id": row[1],
+            "assistant_id": row[2],
+            "connector_label": row[3],
+        }
 
     async def spend_refresh_token(self, refresh_token: str, client_id: str) -> str | None:
         """Revoke the refresh token and return the connection; ``None`` when not usable.
@@ -529,6 +539,24 @@ class AfterlifeOAuthRepository:
             "  AND connection.client_id = %(client_id)s"
             " RETURNING token.connection_id",
             {"token_hash": hash_secret(refresh_token), "client_id": client_id},
+        )
+        return row[0] if row else None
+
+    async def claim_connector_label(self, connection_id: str, connector_label: str) -> str | None:
+        """Tie the connection to the address of the first request and return the tied label.
+
+        The first MCP request of a connection records the address label of the
+        connection (an empty label for ``/afterlife/mcp``). Every later call
+        returns the label recorded first, so the caller compares the tied label
+        with the label of the request and refuses a token presented at another
+        address. Returns ``None`` when the connection is revoked or missing.
+        """
+        row = await self._fetch_one(
+            "UPDATE afterlife_connections"
+            " SET connector_label = COALESCE(connector_label, %(connector_label)s)"
+            " WHERE connection_id = %(connection_id)s AND revoked_at IS NULL"
+            " RETURNING connector_label",
+            {"connection_id": connection_id, "connector_label": connector_label},
         )
         return row[0] if row else None
 

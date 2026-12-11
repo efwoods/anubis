@@ -7309,23 +7309,38 @@ def _afterlife_connector_address(request: Request, assistant_id: str) -> str:
 
 
 async def _afterlife_avatar_for_label(
-    current_user: dict, connector_label: str
+    request: Request, current_user: dict, connector_label: str
 ) -> str | None:
     """The avatar an Afterlife address stands for, or ``None`` when the address names none.
 
-    The address with no label is the personal avatar of the account. A label
-    is the ``assistant_id`` of an avatar the account can reach (the address
-    ``create_avatar`` hands out), or the name of exactly one avatar the account
-    created, lower-cased with every run of other characters as a hyphen
+    The address with no label is the personal avatar of the account, read
+    again on every request, so no other avatar can ever be served there. A
+    label is the ``assistant_id`` of an avatar the account can reach (the
+    address ``create_avatar`` hands out), or the name of exactly one avatar the
+    account created, lower-cased with every run of other characters as a hyphen
     (``/afterlife/mcp/mom``).
     """
-    from src.anubis.utils.personal_avatar import find_personal_avatar
+    from src.anubis.utils.personal_avatar import (
+        personal_avatar_id_for_owner,
+        resolve_personal_avatar,
+    )
+    from src.anubis.utils.runtime_handles import get_postgres_pool
 
     langgraph_client = get_client(headers={"API-KEY": current_user["API_KEY"]})
     caller_user_id = current_user["identities"][0]["user_id"]
     label = connector_label.strip()
     if not label:
-        personal_avatar = await find_personal_avatar(langgraph_client, caller_user_id)
+        # One indexed row read on the hot path; the self-healing resolution
+        # (which provisions a missing personal avatar) only when the row read
+        # finds no personal avatar.
+        personal_assistant_id = await personal_avatar_id_for_owner(
+            get_postgres_pool(), caller_user_id
+        )
+        if personal_assistant_id:
+            return personal_assistant_id
+        personal_avatar = await resolve_personal_avatar(
+            langgraph_client, request, current_user, current_user["API_KEY"]
+        )
         return str(personal_avatar["assistant_id"]) if personal_avatar else None
     try:
         labelled_assistant_id = str(uuid.UUID(label))
@@ -7376,12 +7391,22 @@ async def afterlife_mcp_server(request: Request, connector_label: str = ""):
     A Grok bot adds ``https://<api host>/afterlife/mcp``. A request with no
     access token is answered 401 with the address of the protected-resource
     metadata, which starts the sign-in (``/afterlife/oauth/*``). One completed
-    sign-in is one Afterlife connection. A new connection offers
-    ``create_avatar`` and ``connect_avatar``; either tool binds the connection
-    to one avatar for good, and from then on the connection is the avatar: the
-    server is named after the avatar, carries the reference image of the
-    avatar as the icon, and offers the tools of ``/mcp/avatar/{assistant_id}``.
-    Another avatar needs another Grok bot.
+    sign-in is one Afterlife connection, and the connection is tied to the
+    address of the first request of the connection: a token presented at any
+    other address is refused as invalid, so the client signs in again for the
+    other address.
+
+    The address decides the avatar on every request. ``/afterlife/mcp`` is
+    always the personal avatar of the signed-in account and never offers
+    setup, so connecting a non-personal avatar first can never make the
+    non-personal avatar the avatar of the account's Afterlife connection. ``/afterlife/mcp/<label>`` is the
+    avatar the label names (an ``assistant_id`` or the name of one avatar);
+    only a label that names no avatar starts setup, where ``create_avatar`` or
+    ``connect_avatar`` binds the one connection of the label to an avatar for
+    good. The
+    served connection is named after the avatar, carries the reference image
+    of the avatar as the icon, and offers the tools of
+    ``/mcp/avatar/{assistant_id}``.
 
     ``/afterlife/mcp/{connector_label}`` is the same server under a second
     address. An MCP client that keeps ONE sign-in per server address for every
@@ -7448,25 +7473,46 @@ async def afterlife_mcp_server(request: Request, connector_label: str = ""):
                 (mcp_message.get("params") or {}).get("clientInfo"),
                 sorted(request.headers.keys()),
             )
-    if not connection["assistant_id"]:
-        # The address decides the avatar: no label is the personal avatar of
-        # the account, a label is the avatar the label names. Only an address
-        # that names no avatar leaves the connection in setup.
-        addressed_assistant_id = await _afterlife_avatar_for_label(
-            current_user, connector_label
+    # One sign-in serves one address. Grok keeps a sign-in per server address,
+    # so a token arriving at another address is refused as invalid, which makes
+    # the client sign in again for the other address: an avatar connected under one
+    # address can never be served under another.
+    request_label = connector_label.strip()
+    tied_label = await app.state.afterlife_oauth_repository.claim_connector_label(
+        connection["connection_id"], request_label
+    )
+    if tied_label is None or tied_label != request_label:
+        logger.info(
+            "Afterlife token presented at another address: connection=%s tied=%r request=%r",
+            connection["connection_id"],
+            tied_label,
+            request_label,
         )
-        if addressed_assistant_id:
-            await app.state.afterlife_oauth_repository.bind_connection(
-                connection["connection_id"], addressed_assistant_id
-            )
-            connection = (
-                await app.state.afterlife_oauth_repository.connection_for_access_token(
-                    bearer_credentials.credentials.strip()
-                )
-            ) or connection
-    if connection["assistant_id"]:
+        return _afterlife_unauthorized_response(request, invalid_token=True)
+
+    # The address decides the avatar, on every request: no label is the
+    # personal avatar of the account, a label is the avatar the label names.
+    # Only a label that names no avatar falls back to the avatar chosen in
+    # setup (create_avatar / connect_avatar) for the one connection of the
+    # label. The plain address never enters setup, so whichever avatar is
+    # connected first can never become the avatar of the account's Afterlife
+    # connection.
+    served_assistant_id = await _afterlife_avatar_for_label(
+        request, current_user, request_label
+    )
+    if not served_assistant_id and not request_label:
+        return JSONResponse(
+            content={
+                "detail": "Your personal avatar could not be found. Sign in at"
+                " Neural Nexus once, then try again."
+            },
+            status_code=503,
+        )
+    if not served_assistant_id:
+        served_assistant_id = connection["assistant_id"]
+    if served_assistant_id:
         identity, backend = await _avatar_mcp_identity_and_backend(
-            request, current_user, connection["assistant_id"]
+            request, current_user, served_assistant_id
         )
         # An avatar with no reference image yet keeps the Afterlife logo.
         identity = dataclasses.replace(identity, fallback_icons=afterlife_logo_icons)

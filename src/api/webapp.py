@@ -7225,8 +7225,8 @@ class _AfterlifeSetupBackend:
                 "description": str(assistant.get("description") or ""),
                 "created_by_caller": created_by_caller
                 or bool(earlier_entry and earlier_entry["created_by_caller"]),
-                "connector_address": await _afterlife_bot_address(
-                    self._request, self._current_user, listed_assistant_id
+                "connector_address": _afterlife_connector_address(
+                    self._request, listed_assistant_id
                 ),
                 "picture_address": await _signed_avatar_picture_address(
                     self._request, listed_assistant_id
@@ -7277,8 +7277,8 @@ class _AfterlifeSetupBackend:
             "created": True,
             "assistant_id": created_assistant_id,
             "name": str(created_avatar.get("name") or name),
-            "connector_address": await _afterlife_bot_address(
-                self._request, self._current_user, created_assistant_id
+            "connector_address": _afterlife_connector_address(
+                self._request, created_assistant_id
             ),
             "picture_address": await _signed_avatar_picture_address(
                 self._request, created_assistant_id
@@ -7336,32 +7336,11 @@ class _AfterlifeSetupBackend:
         )
 
 
-async def _afterlife_bot_address(
-    request: Request, current_user: dict, assistant_id: str
-) -> str:
-    """The connector address a spawned Grok bot of one avatar adds: no second sign-in.
+def _afterlife_connector_address(request: Request, assistant_id: str) -> str:
+    """The Afterlife address a Grok bot of one avatar adds as a connector."""
+    from src.anubis.utils.avatar_mcp.afterlife_oauth import AFTERLIFE_MCP_PATH
 
-    The account signed in once, on the Grok bot of the personal avatar. A
-    spawned Grok bot holds a bot link instead of a sign-in of the spawned Grok
-    bot's own: the address carries a credential for one account and one
-    avatar, so the spawned Grok bot connects straight away. The address is the
-    same on every call for the same account and avatar.
-    """
-    from src.anubis.utils.avatar_mcp.afterlife_oauth import AFTERLIFE_BOT_PATH
-
-    credential = await app.state.afterlife_oauth_repository.bot_link_credential_for(
-        _afterlife_account_user_id(current_user), assistant_id
-    )
-    return f"{_public_base_url(request)}{AFTERLIFE_BOT_PATH}/{credential}"
-
-
-def _afterlife_account_user_id(current_user: dict) -> str:
-    """The Auth0 user identifier (``sub``) an Afterlife connection stores for the account."""
-    account_user_id = str(current_user.get("user_id") or "")
-    if "|" in account_user_id:
-        return account_user_id
-    identity = (current_user.get("identities") or [{}])[0]
-    return f"{identity.get('provider') or 'auth0'}|{identity.get('user_id')}"
+    return f"{_public_base_url(request)}{AFTERLIFE_MCP_PATH}/{assistant_id}"
 
 
 async def _afterlife_avatar_for_label(
@@ -7665,77 +7644,6 @@ async def personal_avatar_mcp_server(request: Request):
         )
     identity, backend = await _avatar_mcp_identity_and_backend(
         request, current_user, personal_assistant_id
-    )
-    payload = await handle_avatar_mcp_request(
-        body,
-        identity=identity,
-        backend=backend,
-        maximum_inline_file_bytes=int(
-            getattr(app.state.context, "avatar_mcp_maximum_inline_file_bytes", 0) or 0
-        ),
-        afterlife_directory=_AfterlifeSetupBackend(request, current_user, ""),
-    )
-    if payload is None:
-        return Response(status_code=202)
-    return JSONResponse(content=payload, status_code=200)
-
-
-@app.api_route("/afterlife/bot/{credential}", methods=["GET", "POST", "DELETE"])
-async def afterlife_bot_mcp_server(request: Request, credential: str):
-    """The MCP server of a spawned Grok bot: one avatar, reached with no second sign-in.
-
-    The account signs in once, on the Grok bot of the personal avatar. That
-    Grok bot hands out ``/afterlife/bot/<credential>`` (``list_avatars``,
-    ``create_avatar``), and the credential in the address names one account
-    and one avatar, so the spawned Grok bot is the avatar from the first
-    request. A revoked or forged credential is answered 404.
-    """
-    if not _avatar_mcp_enabled():
-        raise HTTPException(status_code=404, detail="Not found.")
-    if request.method != "POST":
-        return JSONResponse(
-            content={"detail": "The Afterlife MCP endpoint accepts POST only."},
-            status_code=405,
-            headers={"Allow": "POST"},
-        )
-    import dataclasses
-
-    from src.anubis.utils.avatar_mcp.afterlife_oauth import AFTERLIFE_ICON_PATH
-    from src.anubis.utils.avatar_mcp.server import (
-        afterlife_icons,
-        handle_avatar_mcp_request,
-    )
-    from src.security.auth import get_user_for_connected_application
-
-    bot_link = await app.state.afterlife_oauth_repository.bot_link_for_credential(
-        credential.strip()
-    )
-    if bot_link is None:
-        return JSONResponse(
-            content={
-                "detail": "This connector address is not valid any more. Ask the"
-                " Grok bot of your personal avatar for the address again."
-            },
-            status_code=404,
-        )
-    current_user = await get_user_for_connected_application(
-        bot_link["account_user_id"], request
-    )
-    if not current_user:
-        return JSONResponse(
-            content={"detail": "The account of this connector address cannot be used."},
-            status_code=403,
-        )
-    try:
-        body = json.loads(await request.body() or b"null")
-    except ValueError:
-        return _avatar_mcp_parse_error_response()
-    identity, backend = await _avatar_mcp_identity_and_backend(
-        request, current_user, bot_link["assistant_id"]
-    )
-    identity = dataclasses.replace(
-        identity,
-        fallback_icons=afterlife_icons(f"{_public_base_url(request)}{AFTERLIFE_ICON_PATH}"),
     )
     payload = await handle_avatar_mcp_request(
         body,

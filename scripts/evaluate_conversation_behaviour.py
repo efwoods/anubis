@@ -95,7 +95,7 @@ from src.anubis.utils.evaluation.evaluation_call_cache import (  # noqa: E402
 _DRY_RUN_COMPLETION_TOKENS = 150
 
 
-def parse_arguments() -> argparse.Namespace:
+def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--assistant-id", default=None,
                         help="The avatar under test. Not needed for --prompt-variant "
@@ -123,7 +123,13 @@ def parse_arguments() -> argparse.Namespace:
                         help="Print the positions and the projected price; call no model.")
     parser.add_argument("--run-label", default=None)
     parser.add_argument("--concurrency", type=int, default=4)
-    return parser.parse_args()
+    parser.add_argument("--episode-id", action="append", default=None,
+                        help="Score only this episode of the split; repeatable.")
+    return parser
+
+
+def parse_arguments(argument_list: List[str] | None = None) -> argparse.Namespace:
+    return build_argument_parser().parse_args(argument_list)
 
 
 def read_avatar_record(
@@ -258,13 +264,27 @@ def read_scored_turns(run_directory: str) -> List[ScoredTurn]:
     return scored_turns
 
 
-async def run_evaluation(arguments: argparse.Namespace) -> int:
+async def run_evaluation(arguments: argparse.Namespace) -> Dict[str, Any]:
+    """Run one evaluation and return the summary (empty for a dry run).
+
+    The returned summary carries ``output_directory``, so a calling script
+    (section attribution, prompt optimisation, the episode watcher) can pass
+    the run to ``--compare-with`` of a later run.
+    """
     global_context = GlobalContext()
     variant: PromptVariant = parse_prompt_variant(arguments.prompt_variant)
     corpus_directory = os.path.join(
         REPOSITORY_ROOT, "data", "conversation_corpus", arguments.corpus_name
     )
     episodes = read_conversation_episodes(corpus_directory, split=arguments.split)
+    if arguments.episode_id:
+        episodes = [
+            episode for episode in episodes if episode.episode_id in set(arguments.episode_id)
+        ]
+        if not episodes:
+            raise SystemExit(
+                f"None of {arguments.episode_id} is an episode of the {arguments.split} split."
+            )
     episodes_by_id = {episode.episode_id: episode for episode in episodes}
     if arguments.assistant_id:
         avatar = read_avatar_record(
@@ -391,7 +411,7 @@ async def run_evaluation(arguments: argparse.Namespace) -> int:
             )
         print("Dry run: no model was called.")
         cache.close()
-        return 0
+        return {}
 
     semaphore = asyncio.Semaphore(arguments.concurrency)
     budget_was_reached = False
@@ -567,8 +587,9 @@ async def run_evaluation(arguments: argparse.Namespace) -> int:
         report_file.write(report)
     print(report)
     print(f"Run written to {output_directory}")
-    return 0
+    summary["output_directory"] = output_directory
+    return summary
 
 
 if __name__ == "__main__":
-    raise SystemExit(asyncio.run(run_evaluation(parse_arguments())))
+    asyncio.run(run_evaluation(parse_arguments()))

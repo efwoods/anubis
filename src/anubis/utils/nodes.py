@@ -1345,6 +1345,18 @@ async def _build_consciousness_system_message_update(
 
     how_you_move_section = await read_how_you_move_section(assistant_id, runtime.context)
 
+    # How the avatar's own person carries a conversation, counted from real
+    # turns (src/anubis/utils/evaluation/conversation_behaviour_profile.py):
+    # one cached key read, empty until a profile has been stored for the avatar
+    # and CONVERSATION_BEHAVIOUR_PROFILE_ENABLED is TRUE.
+    from src.anubis.utils.evaluation.conversation_behaviour_profile import (
+        read_conversation_behaviour_section,
+    )
+
+    conversation_behaviour_section = await read_conversation_behaviour_section(
+        runtime.store, creator_id, assistant_id, runtime.context
+    )
+
     populated_identity_template = prompt_builder.build_prompt(
         assistant_name=assistant_name,
         assistant_description=assistant_description,
@@ -1362,6 +1374,7 @@ async def _build_consciousness_system_message_update(
         # feeling right now (see src/anubis/utils/psycho/).
         psychological_profile=psychological_profile_text,
         how_you_move=how_you_move_section,
+        conversation_behaviour=conversation_behaviour_section,
         assistant_emotions=current_assistant_emotion_text or None,
         style_profile_str=style_profile_str,
         key_phrases_str=key_phrases_str,

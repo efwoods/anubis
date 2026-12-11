@@ -188,3 +188,54 @@ def test_corpus_round_trip_and_ingested_episode_guard(tmp_path):
     assert episodes_named_in_sources(
         episodes, ["https://www.youtube.com/watch?v=bbbbbbbbbbb", "notes.txt"]
     ) == ["bbbbbbbbbbb"]
+
+
+def test_watcher_finds_only_unknown_transcripts_and_keeps_one_split_for_each_episode(tmp_path):
+    import importlib.util
+    import os
+
+    script_path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "scripts", "watch_published_episodes.py"
+    )
+    specification = importlib.util.spec_from_file_location("watch_published_episodes", script_path)
+    watcher = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(watcher)
+
+    sitemap = "<loc>https://lexfridman.com/solo-transcript</loc>"
+    unknown = watcher.unknown_published_episodes(
+        INDEX_HTML, sitemap, {"https://lexfridman.com/older-transcript"}
+    )
+    assert [episode.transcript_url for episode in unknown] == [
+        "https://lexfridman.com/newest-transcript",
+        "https://lexfridman.com/solo-transcript",
+    ]
+
+    known = _dialogue_episode("bbbbbbbbbbb", 1)
+    write_conversation_corpus(
+        str(tmp_path), [known],
+        {TRAIN_SPLIT: ["bbbbbbbbbbb"], DEVELOPMENT_SPLIT: [], TEST_SPLIT: []},
+        avatar_name="Lex Fridman",
+    )
+    new_episode = _dialogue_episode("ccccccccccc", 0)
+    watcher.add_episode_to_manifest(str(tmp_path), new_episode, split=TEST_SPLIT)
+    assert [e.episode_id for e in read_conversation_episodes(str(tmp_path), split=TEST_SPLIT)] == [
+        "ccccccccccc"]
+    watcher.add_episode_to_manifest(str(tmp_path), new_episode, split=TRAIN_SPLIT)
+    assert read_conversation_episodes(str(tmp_path), split=TEST_SPLIT) == []
+    assert [e.episode_id for e in read_conversation_episodes(str(tmp_path), split=TRAIN_SPLIT)] == [
+        "ccccccccccc", "bbbbbbbbbbb"]
+
+
+def test_an_alias_labels_the_host_only_when_the_alias_is_the_whole_speaker_label():
+    from src.anubis.utils.evaluation.conversation_corpus import role_converted_turns
+
+    segments = [
+        {"speaker": "Lex", "text": "What is a compiler?"},
+        {"speaker": "Lex Luthor", "text": "A compiler translates."},
+    ]
+    without_alias = role_converted_turns(segments, avatar_name="Lex Fridman")
+    with_alias = role_converted_turns(
+        segments, avatar_name="Lex Fridman", avatar_speaker_aliases=["lex"]
+    )
+    assert [turn.role for turn in without_alias] == ["user"]
+    assert [turn.role for turn in with_alias] == ["assistant", "user"]

@@ -48,6 +48,67 @@ _PARTNER_TURN_PHRASES = {
 _MINIMUM_RENDERED_SHARE = 0.08
 
 
+CONVERSATION_BEHAVIOUR_PROFILE_NAMESPACE = "conversation_behaviour_profile"
+CONVERSATION_BEHAVIOUR_PROFILE_KEY = "current"
+
+
+async def write_conversation_behaviour_profile(
+    store: Any,
+    creator_id: str,
+    assistant_id: str,
+    *,
+    profile: Dict[str, Any],
+    section_text: str,
+) -> None:
+    """Store the profile and the rendered section of one avatar.
+
+    The record is written with ``index=False``: the record is read by key and
+    must never be embedded into the vector index of the store.
+    """
+    from src.anubis.utils.store_cache import invalidate_store_cache_entry
+
+    namespace = (creator_id, assistant_id, CONVERSATION_BEHAVIOUR_PROFILE_NAMESPACE)
+    await store.aput(
+        namespace,
+        CONVERSATION_BEHAVIOUR_PROFILE_KEY,
+        {"profile": profile, "section_text": section_text},
+        index=False,
+    )
+    invalidate_store_cache_entry(namespace, CONVERSATION_BEHAVIOUR_PROFILE_KEY)
+
+
+async def read_conversation_behaviour_section(
+    store: Any, creator_id: str | None, assistant_id: str | None, context: Any
+) -> str:
+    """Return the stored section text, or an empty string.
+
+    The section is empty when ``CONVERSATION_BEHAVIOUR_PROFILE_ENABLED`` is not
+    TRUE, when the avatar has no stored profile, and when the read fails: a
+    missing habit section must never fail a reply.
+    """
+    from src.anubis.utils.context import GlobalContext
+
+    enabled = getattr(context, "conversation_behaviour_profile_enabled", None)
+    if enabled is None:
+        enabled = GlobalContext().conversation_behaviour_profile_enabled
+    if str(enabled or "FALSE").upper() != "TRUE":
+        return ""
+    if not store or not creator_id or not assistant_id:
+        return ""
+    try:
+        from src.anubis.utils.store_cache import aget_through_cache
+
+        item = await aget_through_cache(
+            store,
+            (str(creator_id), str(assistant_id), CONVERSATION_BEHAVIOUR_PROFILE_NAMESPACE),
+            CONVERSATION_BEHAVIOUR_PROFILE_KEY,
+        )
+    except Exception:  # noqa: BLE001 - the section is optional
+        return ""
+    value = getattr(item, "value", None) or {}
+    return str(value.get("section_text") or "")
+
+
 @dataclass(frozen=True)
 class LabelledRealTurn:
     """One real turn of the person with the act and the partner turn type."""

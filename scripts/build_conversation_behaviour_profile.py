@@ -58,7 +58,45 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--train-turns", type=int, default=600)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--budget-usd", type=float, default=1.0)
+    parser.add_argument("--assistant-id", default=None,
+                        help="Also store the profile on this avatar, where the system prompt "
+                        "reads the profile when CONVERSATION_BEHAVIOUR_PROFILE_ENABLED is TRUE.")
     return parser.parse_args()
+
+
+async def store_profile(
+    assistant_id: str, profile: dict, section: str, global_context: GlobalContext
+) -> None:
+    """Store the profile on the avatar, under the creator of the avatar."""
+    import psycopg
+    from langgraph.store.base import IndexConfig
+    from langgraph.store.postgres import AsyncPostgresStore
+
+    from src.anubis.utils.evaluation.conversation_behaviour_profile import (
+        write_conversation_behaviour_profile,
+    )
+
+    with psycopg.connect(
+        global_context.async_postgres_store_uri, autocommit=True, connect_timeout=15
+    ) as connection:
+        row = connection.execute(
+            "select metadata->>'user_id' from assistant where assistant_id = %s",
+            (assistant_id,),
+        ).fetchone()
+    if row is None or not row[0]:
+        raise SystemExit(f"No avatar with assistant_id {assistant_id}")
+    async with AsyncPostgresStore.from_conn_string(
+        global_context.async_postgres_store_uri,
+        index=IndexConfig(
+            dims=640,
+            embed="huggingface:" + global_context.embedding_model,
+            fields=["document.kwargs.page_content"],
+        ),
+    ) as store:
+        await write_conversation_behaviour_profile(
+            store, row[0], assistant_id, profile=profile, section_text=section
+        )
+    print(f"Stored the conversation behaviour profile on avatar {assistant_id}")
 
 
 async def build_profile(arguments: argparse.Namespace) -> int:
@@ -123,6 +161,8 @@ async def build_profile(arguments: argparse.Namespace) -> int:
         with open(os.path.join(corpus_directory, file_name), "w", encoding="utf-8") as output_file:
             output_file.write(content)
     print(section)
+    if arguments.assistant_id:
+        await store_profile(arguments.assistant_id, profile, section, global_context)
     print(f"\nLabelled turns: {len(labelled_turns)}; ledger: {cache.ledger()}")
     cache.close()
     return 0

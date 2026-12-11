@@ -50,6 +50,9 @@ SITEMAP_URL = "https://lexfridman.com/post-sitemap.xml"
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--avatar-name", default="Lex Fridman")
+    parser.add_argument("--avatar-speaker-alias", action="append", default=None,
+                        help="A further speaker label of the avatar's person, matched whole "
+                        "(one transcript labels the host \"Lex\"); repeatable.")
     parser.add_argument("--corpus-name", default="lex_fridman")
     parser.add_argument("--maximum-episodes", type=int, default=None)
     parser.add_argument("--request-delay-seconds", type=float, default=1.0)
@@ -154,6 +157,7 @@ async def build_corpus(arguments: argparse.Namespace) -> int:
             guest_name=published_episode.guest_name,
             transcript_url=transcript_url,
             listing_position=published_episode.listing_position,
+            avatar_speaker_aliases=arguments.avatar_speaker_alias or (),
         )
         if episode is None:
             skipped.append(
@@ -169,7 +173,11 @@ async def build_corpus(arguments: argparse.Namespace) -> int:
         test_share=arguments.test_share,
     )
     write_conversation_corpus(
-        corpus_directory, episodes, splits, avatar_name=arguments.avatar_name
+        corpus_directory,
+        episodes,
+        splits,
+        avatar_name=arguments.avatar_name,
+        avatar_speaker_aliases=arguments.avatar_speaker_alias or (),
     )
     print(f"Episodes written: {len(episodes)} to {corpus_directory}")
     for split_name in SPLIT_NAMES:

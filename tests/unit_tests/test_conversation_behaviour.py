@@ -255,3 +255,84 @@ def test_behaviour_profile_counts_habits_and_renders_named_subjects():
                               appended_role_sections={"HOW YOU CARRY A CONVERSATION": section}),
     )
     assert "=== HOW YOU CARRY A CONVERSATION ===" in base_fixed
+
+
+def test_stored_behaviour_section_is_read_only_when_the_flag_is_on():
+    from types import SimpleNamespace
+
+    from src.anubis.utils.evaluation.conversation_behaviour_profile import (
+        read_conversation_behaviour_section,
+        write_conversation_behaviour_profile,
+    )
+
+    class _Store:
+        def __init__(self):
+            self.items = {}
+            self.index_arguments = []
+
+        async def aput(self, namespace, key, value, index=None):
+            self.items[(namespace, key)] = SimpleNamespace(value=value)
+            self.index_arguments.append(index)
+
+        async def aget(self, namespace, key):
+            return self.items.get((namespace, key))
+
+    async def scenario():
+        store = _Store()
+        on = SimpleNamespace(conversation_behaviour_profile_enabled="TRUE")
+        off = SimpleNamespace(conversation_behaviour_profile_enabled="FALSE")
+        before = await read_conversation_behaviour_section(store, "creator-a", "avatar-a", on)
+        await write_conversation_behaviour_profile(
+            store, "creator-a", "avatar-a", profile={"turn_count": 3}, section_text="Short turns."
+        )
+        return (
+            before,
+            await read_conversation_behaviour_section(store, "creator-a", "avatar-a", on),
+            await read_conversation_behaviour_section(store, "creator-a", "avatar-a", off),
+            await read_conversation_behaviour_section(store, "creator-a", "avatar-b", on),
+            store.index_arguments,
+        )
+
+    before, enabled, disabled, other_avatar, index_arguments = asyncio.run(scenario())
+    assert before == "" and enabled == "Short turns." and disabled == "" and other_avatar == ""
+    assert index_arguments == [False]
+
+
+def test_the_template_carries_the_conversation_behaviour_section():
+    from src.anubis.utils.prompts.system_prompts import IDENTITY_SYSTEM_PROMPT_TEMPLATE
+
+    template_text = str(IDENTITY_SYSTEM_PROMPT_TEMPLATE)
+    assert "=== HOW YOU CARRY A CONVERSATION ===" in template_text
+    assert "conversation_behaviour" in template_text
+
+
+def test_optimisation_keeps_a_proposal_only_for_a_gain_with_no_measured_loss():
+    import importlib.util
+    import os
+
+    script_path = os.path.join(
+        os.path.dirname(__file__), "..", "..", "scripts", "optimize_conversation_prompt.py"
+    )
+    specification = importlib.util.spec_from_file_location(
+        "optimize_conversation_prompt", script_path
+    )
+    optimizer = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(optimizer)
+
+    def measured(mean_difference, significant=True):
+        return {
+            "shared_position_count": 80,
+            "mean_difference": mean_difference,
+            "significant": significant,
+        }
+
+    shorter = {"absolute_length_log_ratio": measured(-0.3)}
+    shorter_and_more_questions = {**shorter, "question_match": measured(-0.2)}
+    inside_the_noise = {"act_match": measured(0.05, significant=False)}
+    assert optimizer.proposal_is_an_improvement(shorter)
+    assert not optimizer.proposal_is_an_improvement(shorter_and_more_questions)
+    assert not optimizer.proposal_is_an_improvement(inside_the_noise)
+    assert optimizer.significant_changes(shorter_and_more_questions) == {
+        "improved": ["absolute_length_log_ratio"],
+        "worsened": ["question_match"],
+    }

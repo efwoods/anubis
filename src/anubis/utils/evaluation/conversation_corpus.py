@@ -101,7 +101,10 @@ def word_count(text: str) -> int:
 
 
 def role_converted_turns(
-    segments: Sequence[Dict[str, Any]], *, avatar_name: str
+    segments: Sequence[Dict[str, Any]],
+    *,
+    avatar_name: str,
+    avatar_speaker_aliases: Sequence[str] = (),
 ) -> List[ConversationTurn]:
     """Merge speaker-labelled segments into role-converted turns.
 
@@ -110,14 +113,23 @@ def role_converted_turns(
     other segment is ``user``, and consecutive segments of one role become one
     turn joined by a line break. A ``user`` turn keeps the name of the first
     speaker of the turn.
+
+    ``avatar_speaker_aliases`` are further speaker labels of the avatar's
+    person, matched whole and without regard to case: one published transcript
+    labels the host "Lex", and a first name alone is never matched by the
+    general rule, because a guest may share the first name.
     """
+    alias_labels = {alias.strip().casefold() for alias in avatar_speaker_aliases if alias.strip()}
     turns: List[ConversationTurn] = []
     for segment in segments:
         text = str(segment.get("text") or "").strip()
         if not text:
             continue
         speaker = str(segment.get("speaker") or "").strip()
-        role = "assistant" if speaker_name_matches_avatar(speaker, avatar_name) else "user"
+        is_avatar_speaker = speaker.casefold() in alias_labels or speaker_name_matches_avatar(
+            speaker, avatar_name
+        )
+        role = "assistant" if is_avatar_speaker else "user"
         if turns and turns[-1].role == role:
             turns[-1].text = turns[-1].text + "\n" + text
             continue
@@ -153,9 +165,12 @@ def build_conversation_episode(
     guest_name: str,
     transcript_url: str,
     listing_position: int | None,
+    avatar_speaker_aliases: Sequence[str] = (),
 ) -> ConversationEpisode | None:
     """Build one episode; ``None`` when the avatar's person never speaks."""
-    turns = role_converted_turns(segments, avatar_name=avatar_name)
+    turns = role_converted_turns(
+        segments, avatar_name=avatar_name, avatar_speaker_aliases=avatar_speaker_aliases
+    )
     if not any(turn.role == "assistant" for turn in turns):
         return None
     return ConversationEpisode(
@@ -333,6 +348,7 @@ def write_conversation_corpus(
     splits: Dict[str, List[str]],
     *,
     avatar_name: str,
+    avatar_speaker_aliases: Sequence[str] = (),
 ) -> None:
     """Write one file per episode and the split manifest."""
     episodes_directory = os.path.join(corpus_directory, "episodes")
@@ -344,6 +360,7 @@ def write_conversation_corpus(
             json.dump(episode_to_record(episode), episode_file, ensure_ascii=False, indent=1)
     manifest = {
         "avatar_name": avatar_name,
+        "avatar_speaker_aliases": list(avatar_speaker_aliases),
         "episode_count": len(episodes),
         "splits": splits,
         "episodes": [

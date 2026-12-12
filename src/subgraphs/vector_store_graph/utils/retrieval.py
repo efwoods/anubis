@@ -24,12 +24,20 @@ async def make_text_encoder(model: str = "microsoft/harrier-oss-v1-270m") -> Emb
     from langchain_huggingface import HuggingFaceEmbeddings
 
     logger.info(f"Make text encoder  ENTRYPOINT")
-    embeddings = await asyncio.to_thread(
-        HuggingFaceEmbeddings,
-        model_name=model,
-        model_kwargs={"local_files_only": False, "trust_remote_code": False},
-        # Optional: specify exact cache path
-        cache_folder="src/models/",
-    )
+    from src.anubis.utils.model_load_guard import load_model_exclusively
+
+    def _load_text_encoder() -> Embeddings:
+        return load_model_exclusively(
+            lambda: HuggingFaceEmbeddings(
+                model_name=model,
+                model_kwargs={"local_files_only": False, "trust_remote_code": False},
+                # Optional: specify exact cache path
+                cache_folder="src/models/",
+            ),
+            model,
+            torch_module_of=lambda embeddings: getattr(embeddings, "_client", None),
+        )
+
+    embeddings = await asyncio.to_thread(_load_text_encoder)
 
     return embeddings

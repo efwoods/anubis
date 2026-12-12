@@ -3207,7 +3207,14 @@ async def lifespan(app: FastAPI):
     # changes it, so edited prices take effect without restarting the API.
     initialize_stripe_billing_config(app.state)
     try:
-        embed = "huggingface:" + app.state.context.embedding_model
+        # The embeddings object is loaded under the model load guard, not by the
+        # store from a "huggingface:<model>" string: the Go Emotions warm-up
+        # thread started above loads a model at the same moment, and an
+        # unguarded overlap left the embedding model with mixed weight dtypes
+        # (every store search failed on 2026-12-12; see model_load_guard).
+        from src.anubis.utils.model_load_guard import load_store_embeddings
+
+        embed = load_store_embeddings(app.state.context.embedding_model)
         # IndexConfig key must be ``fields`` (plural). Using ``field`` is ignored and
         # LangGraph falls back to embedding the entire JSON value ("$") — catastrophic
         # when values include multi‑MB reference_image_data URIs on store.aput.

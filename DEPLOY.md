@@ -177,7 +177,40 @@ To deploy by hand, on the instance: `sudo /opt/anubis/scripts/deploy.sh $(git -C
 
 The instance has termination protection (`--disable-api-termination`), because terminating the instance deletes the volume.
 
-## 7. Warnings
+## 7. Media downloads from YouTube (cookies file or proxy)
+
+YouTube answers a request from a data-centre address with "Sign in to confirm you're not a bot" and serves no media. The EC2 instance has a data-centre address, so since the cutover on 2026-12-10 every YouTube address submitted to the production API fails unless one of the two settings below is present (found on 2026-12-12, when the audio of a YouTube video was added to the NAVI avatar). Every `yt_dlp` call of the API reads both settings through `src/anubis/utils/media_download_access.py`.
+
+**Cookies file (try the cookies file first).**
+
+1. Sign in to YouTube with a Google account kept for this purpose only, in a private browser window. Never use a personal account: YouTube can suspend an account whose cookies are used from a server.
+2. Export the cookies of `youtube.com` in Netscape format (the `cookies.txt` format `yt_dlp` documents), then close the private window without signing out. Signing out invalidates the exported cookies.
+3. Copy the cookies file to the instance: `scp youtube_cookies.txt anubis-prod:/opt/anubis/secrets/youtube_cookies.txt`. `secrets/` is in `.gitignore` and `.dockerignore`, so the cookies file is never committed and never built into the image. `/opt/anubis` is mounted at `/deps/anubis` in the API container.
+4. Add to `/opt/anubis/.env`: `MEDIA_DOWNLOAD_COOKIES_FILE=/deps/anubis/secrets/youtube_cookies.txt`
+5. Recreate the production API (a restart keeps the old environment).
+6. Check from the instance: `docker exec anubis-langgraph-api-prod-1 yt-dlp --cookies /deps/anubis/secrets/youtube_cookies.txt --skip-download https://www.youtube.com/watch?v=Ib5QwG4ScFI`
+
+The API downloads with a private copy of the cookies file for each call, so the cookies file on the instance is never rewritten. Exported cookies expire: when YouTube uploads start failing with the same refusal again, export the cookies file again.
+
+**Proxy.** When YouTube refuses the instance even with cookies, set `MEDIA_DOWNLOAD_PROXY_URL` in `/opt/anubis/.env` to a proxy with a residential address (`http://user:password@host:port`). The proxy carries `yt_dlp` downloads only, never web page fetches.
+
+**All three parts are needed (measured on the instance on 2026-12-12 with the video `Ib5QwG4ScFI`).**
+
+| Cookies file | Deno and `yt-dlp-ejs` | `yt-dlp` | Answer of YouTube |
+| --- | --- | --- | --- |
+| no | no | 2026.8.19 | "Sign in to confirm you're not a bot" |
+| yes | no | 2026.8.19 | "The page needs to be reloaded" (no format without the solved challenge script) |
+| yes | yes | 2026.8.19 with `yt-dlp-ejs` 0.8.0 | the challenge solver fails on the current player script |
+| yes | yes | 2026.12.6 with `yt-dlp-ejs` 0.9.0 | the audio is served |
+| no | yes | 2026.12.6 | "Sign in to confirm you're not a bot" |
+
+YouTube changes the player script often. When signed-in downloads fail again with "n challenge solving failed", raise `yt-dlp` and `yt-dlp-ejs` together in `pyproject.toml` and `production-constraints.txt` (`uv pip install --dry-run "yt-dlp[default]"` names the matching pair).
+
+**Exporting the cookies file from Chrome on the development machine.** `yt_dlp.cookies.extract_cookies_from_browser("chrome")` reads the cookie store of the Chrome profile; the `secretstorage` package must be installed, or the GNOME keyring key is not read and the sign-in cookies come out empty. Keep only the cookies of `youtube.com` (the cookie store holds every site of the profile), and do not browse YouTube in that profile afterwards: YouTube rotates the cookies of a session in use, which ends the exported copy early.
+
+**Native packages are pinned.** `Dockerfile.anubis.base` pins `ffmpeg-7`, `libsndfile`, `libgomp` and `chromium` and ends the native section with a check that `ffmpeg`, `ffprobe`, `chromium` and `deno` start. The unpinned install of 2026-12-10 took builds that need glibc 2.44 on a base image with glibc 2.43, so `ffmpeg`, `ffprobe` and `chromium` could not start in production until the release of this section.
+
+## 8. Warnings
 
 - **Live Stripe writes on every deploy.** Every production `up` runs `stripe-provision --live`, which writes to the live Stripe account. Re-running `stripe-provision` changes nothing, so the writes are safe, but the writes happen on every deploy.
 - **Downtime.** Each deploy that changes the image recreates the production container: requests are refused from the recreate until the healthcheck passes. `dcrp.sh` runs `down` before `up` and is not used on the instance.

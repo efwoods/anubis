@@ -1345,6 +1345,18 @@ async def _build_consciousness_system_message_update(
 
     how_you_move_section = await read_how_you_move_section(assistant_id, runtime.context)
 
+    # How the avatar's own person carries a conversation, counted from real
+    # turns (src/anubis/utils/evaluation/conversation_behaviour_profile.py):
+    # one cached key read, empty until a profile has been stored for the avatar
+    # and CONVERSATION_BEHAVIOUR_PROFILE_ENABLED is TRUE.
+    from src.anubis.utils.evaluation.conversation_behaviour_profile import (
+        read_conversation_behaviour_section,
+    )
+
+    conversation_behaviour_section = await read_conversation_behaviour_section(
+        runtime.store, creator_id, assistant_id, runtime.context
+    )
+
     populated_identity_template = prompt_builder.build_prompt(
         assistant_name=assistant_name,
         assistant_description=assistant_description,
@@ -1362,6 +1374,7 @@ async def _build_consciousness_system_message_update(
         # feeling right now (see src/anubis/utils/psycho/).
         psychological_profile=psychological_profile_text,
         how_you_move=how_you_move_section,
+        conversation_behaviour=conversation_behaviour_section,
         assistant_emotions=current_assistant_emotion_text or None,
         style_profile_str=style_profile_str,
         key_phrases_str=key_phrases_str,
@@ -2154,6 +2167,54 @@ async def load_consciousness(
     return input_update
 
 
+async def build_system_message_outside_graph(
+    store, assistant_config: dict, latest_message_text: str
+) -> SystemMessage:
+    """Build the real system message with store reads only, outside the graph.
+
+    The returned ``SystemMessage`` is the message ``load_consciousness`` writes
+    to the state: the full prompt text, with the offset where the per-turn
+    sections begin in ``additional_kwargs`` (``PER_TURN_SECTION_START_KEY``).
+    No model is called. The pre-request token estimate and the conversation
+    replay evaluation both build the prompt through this function, so both
+    read exactly the prompt a real turn would send. ``assistant_config`` is
+    described on ``build_system_prompt_text_for_estimation``.
+    """
+    from types import SimpleNamespace
+
+    configurable = assistant_config.get("configurable") or {}
+    user_id = configurable.get("user_id")
+    assistant_id = configurable.get("assistant_id")
+    if not user_id or not assistant_id:
+        raise ValueError(
+            "Building the system message requires configurable.user_id and "
+            "configurable.assistant_id in the assistant config."
+        )
+
+    synthetic_state: dict = {
+        "messages": [HumanMessage(content=latest_message_text or "")],
+        "user_state": {"user_id": user_id},
+        "assistant_state": {"assistant_id": assistant_id},
+        "skip_name_learning": True,
+    }
+    # ``_build_consciousness_system_message_update`` also reads optional
+    # ``runtime.context.debug_system_prompt`` via getattr (safe when absent).
+    # A lightweight stand-in with assistant_ctx / user_ctx is enough here.
+    stand_in_context = SimpleNamespace(
+        assistant_ctx=configurable.get("assistant_ctx") or {},
+        user_ctx=configurable.get("user_ctx") or {},
+    )
+    runtime_stand_in = SimpleNamespace(
+        store=store,
+        context=stand_in_context,
+    )
+    input_update = await _build_consciousness_system_message_update(
+        synthetic_state, assistant_config, runtime_stand_in
+    )
+    system_message: SystemMessage = input_update["system_message"][0]
+    return system_message
+
+
 async def build_system_prompt_text_for_estimation(
     store, assistant_config: dict, latest_message_text: str
 ) -> str:
@@ -2175,35 +2236,7 @@ async def build_system_prompt_text_for_estimation(
     ``configurable.assistant_ctx`` (including ``metadata.user_id``, the
     creator), and optionally ``configurable.user_ctx``.
     """
-    from types import SimpleNamespace
-
-    configurable = assistant_config.get("configurable") or {}
-    user_id = configurable.get("user_id")
-    assistant_id = configurable.get("assistant_id")
-    if not user_id or not assistant_id:
-        raise ValueError(
-            "System-prompt estimation requires configurable.user_id and "
-            "configurable.assistant_id in the assistant config."
-        )
-
-    synthetic_state: dict = {
-        "messages": [HumanMessage(content=latest_message_text or "")],
-        "user_state": {"user_id": user_id},
-        "assistant_state": {"assistant_id": assistant_id},
-        "skip_name_learning": True,
-    }
-    # ``_build_consciousness_system_message_update`` also reads optional
-    # ``runtime.context.debug_system_prompt`` via getattr (safe when absent).
-    # A lightweight stand-in with assistant_ctx / user_ctx is enough here.
-    estimation_context = SimpleNamespace(
-        assistant_ctx=configurable.get("assistant_ctx") or {},
-        user_ctx=configurable.get("user_ctx") or {},
+    system_message = await build_system_message_outside_graph(
+        store, assistant_config, latest_message_text
     )
-    runtime_stand_in = SimpleNamespace(
-        store=store,
-        context=estimation_context,
-    )
-    input_update = await _build_consciousness_system_message_update(
-        synthetic_state, assistant_config, runtime_stand_in
-    )
-    return input_update["system_message"][0].content
+    return str(system_message.content)

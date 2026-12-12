@@ -458,6 +458,13 @@ class GlobalContext:
         },
     )
 
+    conversation_behaviour_profile_enabled: str = field(
+        default="FALSE",
+        metadata={
+            "description": "TRUE to render the stored conversation behaviour profile of an avatar (how often the person asks, reacts, states or only acknowledges after each kind of partner turn, and how long the turns of the person are, counted from real turns by scripts/build_conversation_behaviour_profile.py) as the HOW YOU CARRY A CONVERSATION section of the system prompt. FALSE leaves the section empty. Off by default: on 2026-12-11 the section shortened generated turns significantly and did not change the choice of conversation act. Env CONVERSATION_BEHAVIOUR_PROFILE_ENABLED."
+        },
+    )
+
     """ <Psychological analysis (passive latent-feature analysis of the target)> """
 
     enable_psychological_analysis: str = field(
@@ -643,6 +650,20 @@ class GlobalContext:
         default="TRUE",
         metadata={
             "description": "TRUE reads a speaker-labelled transcript published by the source of a YouTube video (for example lexfridman.com) instead of paying a diarizer for that video. Env PUBLISHED_TRANSCRIPT_LOOKUP_ENABLED."
+        },
+    )
+
+    media_download_cookies_file: str = field(
+        default=None,
+        metadata={
+            "description": "Path, inside the API container, of a Netscape-format cookies file of a signed-in account. Every yt_dlp download sends the cookies, which gets a download past the bot check YouTube applies to a data-centre address. Each download uses a private copy, so the file at the path is never rewritten. Empty downloads without cookies. Env MEDIA_DOWNLOAD_COOKIES_FILE."
+        },
+    )
+
+    media_download_proxy_url: str = field(
+        default=None,
+        metadata={
+            "description": "Proxy address every yt_dlp download is sent through (for example http://user:password@host:port), for a media host that refuses the address of the server. Applies to yt_dlp downloads only, never to web page fetches. Empty downloads directly. Env MEDIA_DOWNLOAD_PROXY_URL."
         },
     )
 

@@ -234,3 +234,8 @@ cython_debug/
 
 # Local-only competitor research; never published
 .competitors/
+
+# Credentials copied to the server by hand (for example the cookies file
+# MEDIA_DOWNLOAD_COOKIES_FILE names). Never committed and never baked into
+# the image.
+secrets/

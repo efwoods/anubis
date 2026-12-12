@@ -590,6 +590,8 @@ import re
 
 import yt_dlp
 
+from src.anubis.utils.media_download_access import media_download_access_options
+
 
 async def download_transcript(
     url: str, lang: str = "en", auto_subs: bool = True, output_dir: Optional[str] = None
@@ -621,6 +623,7 @@ async def download_transcript(
         "outtmpl": os.path.join(out_dir, "%(title)s.%(ext)s"),
         "quiet": True,
         "no_warnings": False,
+        **media_download_access_options(),
     }
 
     # yt_dlp.YoutubeDL is a *synchronous* context manager and extract_info blocks,
@@ -687,7 +690,11 @@ def parse_vtt(vtt_path: str) -> str:
 
 def list_available_subtitles(url: str) -> dict:
     """List all available subtitle languages for a video."""
-    ydl_opts = {"quiet": True, "skip_download": True}
+    ydl_opts = {
+        "quiet": True,
+        "skip_download": True,
+        **media_download_access_options(),
+    }
 
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(url, download=False)
@@ -925,7 +932,11 @@ async def get_remote_video_metadata(url: str) -> dict:
     """
 
     def _probe() -> dict:
-        ydl_options = {"quiet": True, "skip_download": True}
+        ydl_options = {
+            "quiet": True,
+            "skip_download": True,
+            **media_download_access_options(),
+        }
         with yt_dlp.YoutubeDL(ydl_options) as ydl:
             info = ydl.extract_info(url, download=False)
         info = info or {}
@@ -1006,6 +1017,7 @@ async def get_remote_playlist_video_durations(url: str) -> list[float]:
             "quiet": True,
             "skip_download": True,
             "extract_flat": "in_playlist",
+            **media_download_access_options(),
         }
         with yt_dlp.YoutubeDL(ydl_options) as ydl:
             info = ydl.extract_info(url, download=False)

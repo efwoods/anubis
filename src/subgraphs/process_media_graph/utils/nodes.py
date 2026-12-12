@@ -3570,6 +3570,36 @@ async def _expand_url_media_item(
             )
         ]
 
+    # A fetch that failed is reported and never read. ``URLDocumentLoaderClass.load``
+    # answers a failed fetch with a placeholder item ("[URL fetch failed: ...]",
+    # ``status`` "error"). Before 2026-12-12 the placeholder item was processed
+    # like fetched text, so a YouTube refusal paid for one classification call
+    # of the placeholder text before the error was reported.
+    failed_fetch_documents = [
+        Document(
+            page_content=str(item.get("content") or f"[URL fetch failed: {url}]"),
+            metadata={
+                "type": "url",
+                "status": "error",
+                "error": str(
+                    (item.get("metadata") or {}).get("error") or "url_fetch_failed"
+                ),
+                "filename": filename,
+                "namespace_filename": namespace_filename,
+            },
+        )
+        for item in expanded_items
+        if (item.get("metadata") or {}).get("status") == "error"
+    ]
+    if failed_fetch_documents:
+        expanded_items = [
+            item
+            for item in expanded_items
+            if (item.get("metadata") or {}).get("status") != "error"
+        ]
+        if not expanded_items:
+            return failed_fetch_documents
+
     existing = existing_namespaces or set()
     total_children = len(expanded_items)
     _emit_media_progress("expanding", url=url, total=total_children)
@@ -3611,7 +3641,7 @@ async def _expand_url_media_item(
         pending.append(item)
 
     if not pending:
-        return []
+        return failed_fetch_documents
 
     async def _run_child(child_index: int, item: Dict[str, Any]) -> List[Document]:
         _emit_media_progress(
@@ -3654,7 +3684,7 @@ async def _expand_url_media_item(
     results = await asyncio.gather(
         *(_run_child(i, item) for i, item in enumerate(pending))
     )
-    collected: List[Document] = []
+    collected: List[Document] = list(failed_fetch_documents)
     for child_docs in results:
         if isinstance(child_docs, list):
             collected.extend(child_docs)

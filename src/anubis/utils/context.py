@@ -653,6 +653,20 @@ class GlobalContext:
         },
     )
 
+    media_download_cookies_file: str = field(
+        default=None,
+        metadata={
+            "description": "Path, inside the API container, of a Netscape-format cookies file of a signed-in account. Every yt_dlp download sends the cookies, which gets a download past the bot check YouTube applies to a data-centre address. Each download uses a private copy, so the file at the path is never rewritten. Empty downloads without cookies. Env MEDIA_DOWNLOAD_COOKIES_FILE."
+        },
+    )
+
+    media_download_proxy_url: str = field(
+        default=None,
+        metadata={
+            "description": "Proxy address every yt_dlp download is sent through (for example http://user:password@host:port), for a media host that refuses the address of the server. Applies to yt_dlp downloads only, never to web page fetches. Empty downloads directly. Env MEDIA_DOWNLOAD_PROXY_URL."
+        },
+    )
+
     assemblyai_api_key: str = field(
         default=None,
         metadata={"description": "AssemblyAI key for diarization. Env ASSEMBLYAI_API_KEY."},

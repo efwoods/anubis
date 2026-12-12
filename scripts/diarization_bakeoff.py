@@ -121,6 +121,8 @@ def download_audio(video_url: str, directory: str, maximum_seconds: float | None
     """Download the video's audio as mp3 (trimmed when asked) and return the path."""
     import yt_dlp
 
+    from src.anubis.utils.media_download_access import media_download_access_options
+
     video_id = youtube_video_id(video_url) or "audio"
     output_template = os.path.join(directory, f"{video_id}.%(ext)s")
     options = {
@@ -130,6 +132,7 @@ def download_audio(video_url: str, directory: str, maximum_seconds: float | None
         "postprocessors": [
             {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "128"}
         ],
+        **media_download_access_options(),
     }
     with yt_dlp.YoutubeDL(options) as downloader:
         downloader.download([video_url])

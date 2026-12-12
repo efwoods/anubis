@@ -540,6 +540,10 @@ class URLDocumentLoaderClass:
             )
         except Exception as exc:  # pragma: no cover - logged for the operator
             logger.exception("URLDocumentLoaderClass.load failed for %s: %s", url, exc)
+            from src.anubis.utils.media_download_access import (
+                describe_media_download_refusal,
+            )
+
             return [
                 {
                     "type": "text",
@@ -550,7 +554,7 @@ class URLDocumentLoaderClass:
                         "user_id": user_id,
                         "assistant_id": assistant_id,
                         "status": "error",
-                        "error": str(exc),
+                        "error": describe_media_download_refusal(exc) or str(exc),
                     },
                 }
             ]
@@ -1091,12 +1095,17 @@ def _extract_playlist_entries_sync(url: str) -> tuple[List[Dict[str, Any]], str]
     """Sync helper: flat-extract playlist entries + title via ``yt_dlp`` (no download)."""
     import yt_dlp  # local import: heavy module
 
+    from src.anubis.utils.media_download_access import (
+        media_download_access_options,
+    )
+
     ydl_opts = {
         "extract_flat": "in_playlist",
         "skip_download": True,
         "quiet": True,
         "no_warnings": True,
         "noprogress": True,
+        **media_download_access_options(),
     }
     # A channel link is asked for by its Videos tab, because a bare channel URL
     # flat-extracts into the channel's tabs rather than into videos.
@@ -1139,6 +1148,10 @@ def _download_youtube_audio_b64_sync(url: str) -> tuple[str, str]:
     """Sync helper for ``yt_dlp`` audio download + base64 encode."""
     import yt_dlp  # local import: heavy module
 
+    from src.anubis.utils.media_download_access import (
+        media_download_access_options,
+    )
+
     with tempfile.TemporaryDirectory() as tmpdir:
         outtmpl = os.path.join(tmpdir, "%(id)s.%(ext)s")
         ydl_opts = {
@@ -1158,6 +1171,7 @@ def _download_youtube_audio_b64_sync(url: str) -> tuple[str, str]:
                     "preferredquality": "192",
                 }
             ],
+            **media_download_access_options(),
         }
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
@@ -1324,6 +1338,10 @@ def _download_recorded_video_b64_sync(url: str, media_max_bytes: int) -> tuple[s
     """
     import yt_dlp  # local import: heavy module
 
+    from src.anubis.utils.media_download_access import (
+        media_download_access_options,
+    )
+
     with tempfile.TemporaryDirectory() as download_directory:
         download_options = {
             "format": (
@@ -1337,6 +1355,7 @@ def _download_recorded_video_b64_sync(url: str, media_max_bytes: int) -> tuple[s
             # One recording, never a whole playlist or channel.
             "noplaylist": True,
             "max_filesize": media_max_bytes,
+            **media_download_access_options(),
         }
         with yt_dlp.YoutubeDL(download_options) as downloader:
             video_information = downloader.extract_info(url, download=True)

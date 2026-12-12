@@ -28,7 +28,42 @@ FROM langchain/langgraph-api:0.11.1-py3.12-wolfi
 #                  package manager; the Playwright-managed Chromium download
 #                  is NOT used because wolfi lacks the apt tooling that
 #                  `playwright install --with-deps` requires.
-RUN apk add --no-cache ffmpeg-7 libsndfile libgomp chromium
+#
+# Every apk package is pinned to the version in the tested local image. The
+# package index of the base image offers newer builds of ffmpeg-7 and chromium
+# that need glibc 2.44, while the base image carries glibc 2.43 and the package
+# index offers no newer glibc. The unpinned install on the EC2 instance on
+# 2026-12-10 took those newer builds, so in production ffmpeg, ffprobe and
+# chromium all failed to start ("GLIBC_2.44 not found"), which broke every
+# audio conversion and the Playwright browser tools (found 2026-12-12). To move
+# to a newer package: change the version here, rebuild the local image, and run
+# the check at the end of this file's native section.
+RUN apk add --no-cache \
+    ffmpeg-7=7.1.5-r0 \
+    libsndfile=1.2.2-r4 \
+    libgomp=16.1.0-r4 \
+    chromium=150.0.7871.181-r0
+
+# Deno: the JavaScript runtime yt_dlp runs the challenge script of YouTube
+# with (together with the yt-dlp-ejs package). A signed-in download (the
+# cookies file of MEDIA_DOWNLOAD_COOKIES_FILE) gets no audio or video format
+# until the challenge is solved. The Wolfi repository has no Deno package, so
+# the official release binary is installed, pinned by version and checked
+# against the SHA-256 of the release archive.
+ARG DENO_VERSION=v2.9.9
+ARG DENO_ARCHIVE_SHA256=96d071a7efe3104f3aab665ea4cfd7be8268a9b0e1ecdb4648b0108da91dd909
+RUN python -c "import hashlib, io, os, urllib.request, zipfile; \
+archive = urllib.request.urlopen('https://github.com/denoland/deno/releases/download/${DENO_VERSION}/deno-x86_64-unknown-linux-gnu.zip').read(); \
+digest = hashlib.sha256(archive).hexdigest(); \
+assert digest == '${DENO_ARCHIVE_SHA256}', 'Deno archive SHA-256 mismatch: ' + digest; \
+zipfile.ZipFile(io.BytesIO(archive)).extract('deno', '/usr/local/bin'); \
+os.chmod('/usr/local/bin/deno', 0o755)"
+
+# Fail the build, instead of production, when a native program cannot start.
+RUN ffmpeg -version > /dev/null \
+    && ffprobe -version > /dev/null \
+    && chromium --version > /dev/null \
+    && deno --version > /dev/null
 
 # Points the Playwright browser tools at the apk-installed Chromium binary.
 # Overridable at runtime; when empty the tools fall back to the

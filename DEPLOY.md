@@ -194,7 +194,21 @@ The API downloads with a private copy of the cookies file for each call, so the 
 
 **Proxy.** When YouTube refuses the instance even with cookies, set `MEDIA_DOWNLOAD_PROXY_URL` in `/opt/anubis/.env` to a proxy with a residential address (`http://user:password@host:port`). The proxy carries `yt_dlp` downloads only, never web page fetches.
 
-**JavaScript runtime (not installed).** `yt_dlp` warns that YouTube extraction without a JavaScript runtime is deprecated. The image carries no JavaScript runtime: the Wolfi repository has no Deno package, and the Wolfi `nodejs-24` package needs a newer glibc than the pinned base image carries (`GLIBC_2.44 not found`, measured 2026-12-12). The code already enables Deno and Node.js (`js_runtimes`), so adding the standalone Deno binary and the `yt-dlp-ejs` package to `Dockerfile.anubis.base` needs no code change. The addition is untested.
+**All three parts are needed (measured on the instance on 2026-12-12 with the video `Ib5QwG4ScFI`).**
+
+| Cookies file | Deno and `yt-dlp-ejs` | `yt-dlp` | Answer of YouTube |
+| --- | --- | --- | --- |
+| no | no | 2026.8.19 | "Sign in to confirm you're not a bot" |
+| yes | no | 2026.8.19 | "The page needs to be reloaded" (no format without the solved challenge script) |
+| yes | yes | 2026.8.19 with `yt-dlp-ejs` 0.8.0 | the challenge solver fails on the current player script |
+| yes | yes | 2026.12.6 with `yt-dlp-ejs` 0.9.0 | the audio is served |
+| no | yes | 2026.12.6 | "Sign in to confirm you're not a bot" |
+
+YouTube changes the player script often. When signed-in downloads fail again with "n challenge solving failed", raise `yt-dlp` and `yt-dlp-ejs` together in `pyproject.toml` and `production-constraints.txt` (`uv pip install --dry-run "yt-dlp[default]"` names the matching pair).
+
+**Exporting the cookies file from Chrome on the development machine.** `yt_dlp.cookies.extract_cookies_from_browser("chrome")` reads the cookie store of the Chrome profile; the `secretstorage` package must be installed, or the GNOME keyring key is not read and the sign-in cookies come out empty. Keep only the cookies of `youtube.com` (the cookie store holds every site of the profile), and do not browse YouTube in that profile afterwards: YouTube rotates the cookies of a session in use, which ends the exported copy early.
+
+**Native packages are pinned.** `Dockerfile.anubis.base` pins `ffmpeg-7`, `libsndfile`, `libgomp` and `chromium` and ends the native section with a check that `ffmpeg`, `ffprobe`, `chromium` and `deno` start. The unpinned install of 2026-12-10 took builds that need glibc 2.44 on a base image with glibc 2.43, so `ffmpeg`, `ffprobe` and `chromium` could not start in production until the release of this section.
 
 ## 8. Warnings
 

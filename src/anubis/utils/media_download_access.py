@@ -12,9 +12,11 @@ the API merges the same settings from ``media_download_access_options``:
 * a proxy with a residential address (``MEDIA_DOWNLOAD_PROXY_URL``).
 
 Every call also names the JavaScript runtimes ``yt_dlp`` may use for the
-challenge script of YouTube. The production image carries no JavaScript runtime
-yet (see ``DEPLOY.md``), and ``yt_dlp`` extracts without a runtime, with a
-deprecation warning.
+challenge script of YouTube. A signed-in download is served no audio or video
+format until the challenge script is solved (measured on the EC2 instance on
+2026-12-12: cookies alone changed the refusal to "The page needs to be
+reloaded"), so the image carries Deno and the ``yt-dlp-ejs`` package
+(``Dockerfile.anubis.base``).
 
 ``describe_media_download_refusal`` turns the refusal text of a media host into
 one sentence a person can act on.

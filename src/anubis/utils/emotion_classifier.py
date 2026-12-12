@@ -41,8 +41,14 @@ def _loaded_go_emotions_classifier() -> Any:
     if _go_emotions_classifier is None:
         from transformers import pipeline
 
-        _go_emotions_classifier = pipeline(
-            "text-classification", model=GO_EMOTIONS_MODEL_ID
+        from src.anubis.utils.model_load_guard import load_model_exclusively
+
+        # Guarded: an unguarded load here changed the torch default dtype while
+        # the store embedding model was being built (see model_load_guard).
+        _go_emotions_classifier = load_model_exclusively(
+            lambda: pipeline("text-classification", model=GO_EMOTIONS_MODEL_ID),
+            GO_EMOTIONS_MODEL_ID,
+            torch_module_of=lambda classifier: getattr(classifier, "model", None),
         )
     return _go_emotions_classifier
 

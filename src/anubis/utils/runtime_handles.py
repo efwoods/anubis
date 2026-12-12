@@ -231,9 +231,14 @@ def get_sentence_embedder() -> object:
         model_name = GlobalContext().embedding_model
         # Harrier (Gemma3) defaults to bfloat16 weights; on CPU, activations can stay
         # float32 and Gemma3 MLP layers raise "BFloat16 != float". Force float32 load.
-        _sentence_embedder = SentenceTransformer(
+        from src.anubis.utils.model_load_guard import load_model_exclusively
+
+        _sentence_embedder = load_model_exclusively(
+            lambda: SentenceTransformer(
+                model_name,
+                model_kwargs={"torch_dtype": torch.float32},
+            ),
             model_name,
-            model_kwargs={"torch_dtype": torch.float32},
         )
     return _sentence_embedder
 

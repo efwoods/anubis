@@ -343,6 +343,7 @@ Numbered phases from `milestones-roadmap.md`, with current status:
 
 - **Prompts**: follow the OpenAI GPT-5 prompting guide conventions
 - **Env vars**: define in `.env` + `.env.dev` (uppercase), add a `field(default=None, metadata={"description": "..."})` in `GlobalContext` (lowercase), access via `context = GlobalContext()` at the top of functions and pass through nested calls
+- **Model loads go through `load_model_exclusively`** (`src/anubis/utils/model_load_guard.py`): `transformers` changes the process-wide torch default dtype while a model is built, so two overlapping model loads leave a model with mixed weight dtypes that fails on every forward pass (`BFloat16 != float`; every store search of `app.state.store` failed in production on 2026-12-12). `load_store_embeddings` builds the embeddings object of `app.state.store`. Tests: `tests/unit_tests/test_model_load_guard.py`.
 - **Imports for cold-start perf**: heavy SDK imports (`langchain_community`, provider SDKs) must be lazy (inside functions or conditional branches), not at module scope — several imports were already moved to avoid 7–13 s cold-start penalties
 - **`internal_thoughts`**: parallel to `messages`; used for the agent's tool-call loop so tool turns don't emit `assistant_token` stream events meant for the user
 <!--

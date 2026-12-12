@@ -2688,18 +2688,31 @@ async def process_media_item_task(
                     # CPU/GPU-bound and would otherwise freeze the single asyncio
                     # loop, starving the media-job SSE stream and any concurrent
                     # request (e.g. the progress endpoint's auth call).
+                    # The shared sentence embedder is used, not a model loaded
+                    # for each upload: a model load changes the torch default
+                    # dtype for the whole process while the load runs (see
+                    # model_load_guard) and costs seconds on every upload.
                     def _compute_reference_similarity() -> Any:
-                        from sentence_transformers import SentenceTransformer
+                        from src.anubis.utils.runtime_handles import (
+                            run_with_sentence_embedder,
+                        )
 
-                        model = SentenceTransformer(runtime.context.embedding_model)
-                        embedding = model.encode(transcription_text)
                         reference_audio_sentence = (
                             "The quick fox jumped over the brown lazy dog."
                         )
-                        reference_audio_embedding = model.encode(
-                            reference_audio_sentence
+
+                        def _similarity_to_calibration_sentence(model: Any) -> Any:
+                            embedding = model.encode(transcription_text)
+                            reference_audio_embedding = model.encode(
+                                reference_audio_sentence
+                            )
+                            return model.similarity(
+                                embedding, reference_audio_embedding
+                            )
+
+                        return run_with_sentence_embedder(
+                            _similarity_to_calibration_sentence
                         )
-                        return model.similarity(embedding, reference_audio_embedding)
 
                     similarity = await asyncio.to_thread(_compute_reference_similarity)
                     if similarity >= 0.80:

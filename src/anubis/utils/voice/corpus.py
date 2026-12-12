@@ -379,8 +379,13 @@ async def ensure_instant_voice(
     assistant_id: str,
     avatar_name: str = "",
     newest_first: bool = False,
+    instant_minimum_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Create the instant clone once the corpus reaches the minimum.
+
+    ``instant_minimum_seconds`` replaces the configured minimum for this call:
+    speech the owner added in the Voice section builds the clone from
+    ``VOICE_UPLOAD_INSTANT_VOICE_CLONE_MINIMUM_SECONDS``.
 
     Idempotent: nothing happens below the minimum, and a clone that exists is
     never rebuilt — the first instant voice is final. Later clips only grow
@@ -395,7 +400,12 @@ async def ensure_instant_voice(
     collected = float(await repository.total_voice_seconds(assistant_id))
     record["collected_seconds"] = collected
 
-    if collected < thresholds.instant_minimum or not voice_configured(context):
+    required_seconds = (
+        float(instant_minimum_seconds)
+        if instant_minimum_seconds is not None
+        else thresholds.instant_minimum
+    )
+    if collected < required_seconds or not voice_configured(context):
         await repository.upsert_voice(record)
         return record
 
@@ -846,8 +856,11 @@ async def add_voice_clip(
     source_document_name: str | None = None,
     is_personal_avatar: bool = False,
     avatar_name: str = "",
+    instant_minimum_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Store one target-only clip and advance the clone state machine.
+
+    ``instant_minimum_seconds`` is handed to ``ensure_instant_voice``.
 
     Every avatar's corpus feeds its instant clone. Only the personal avatar's
     corpus keeps growing past the instant target toward the professional
@@ -900,6 +913,7 @@ async def add_voice_clip(
         user_id=user_id,
         assistant_id=assistant_id,
         avatar_name=avatar_name,
+        instant_minimum_seconds=instant_minimum_seconds,
     )
     if is_personal_avatar:
         record = await prepare_professional_voice(

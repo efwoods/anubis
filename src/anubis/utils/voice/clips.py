@@ -16,6 +16,8 @@ import asyncio
 import base64
 import logging
 import os
+import re
+import subprocess
 import tempfile
 from typing import Any
 
@@ -23,6 +25,21 @@ logger = logging.getLogger(__name__)
 
 _FADE_SECONDS = 0.025
 _MINIMUM_WINDOW_SECONDS = 0.3
+
+# Short vocalizations ("Hey!", "Listen!"): a diarizer attributes transcribed
+# words, so a recording of one-word shouts comes back with almost no speaker
+# turns although the voice is audible throughout. The stretches of sound between
+# silences are read from the audio instead.
+SILENCE_THRESHOLD_DECIBELS = -35.0
+"""Sound below this level counts as silence between two vocalizations."""
+MINIMUM_SILENCE_SECONDS = 0.25
+"""A quieter stretch shorter than this stays inside one vocalization."""
+MAXIMUM_VOCALIZATION_SECONDS = 6.0
+"""A stretch of unbroken sound longer than this is music or noise, not a short vocalization."""
+
+_SILENCE_START_PATTERN = re.compile(r"silence_start:\s*(-?[0-9.]+)")
+_SILENCE_END_PATTERN = re.compile(r"silence_end:\s*(-?[0-9.]+)")
+_DURATION_PATTERN = re.compile(r"Duration:\s*(\d+):(\d+):([0-9.]+)")
 
 
 def _decode_to_temp_file(audio_data_uri: str) -> str:
@@ -57,6 +74,123 @@ def target_windows(turns: list[dict[str, Any]]) -> list[tuple[float, float]]:
         else:
             merged.append((start, end))
     return merged
+
+
+def windows_between_silences(
+    silences: list[tuple[float, float]], total_seconds: float
+) -> list[tuple[float, float]]:
+    """Return the ``(start, end)`` windows of sound left between ``silences``."""
+    windows: list[tuple[float, float]] = []
+    cursor = 0.0
+    for silence_start, silence_end in sorted(silences):
+        silence_start = max(0.0, min(silence_start, total_seconds))
+        if silence_start > cursor:
+            windows.append((cursor, silence_start))
+        cursor = max(cursor, min(silence_end, total_seconds))
+    if total_seconds > cursor:
+        windows.append((cursor, total_seconds))
+    return windows
+
+
+def short_vocalization_windows(
+    sounding_windows: list[tuple[float, float]],
+    *,
+    maximum_seconds: float = MAXIMUM_VOCALIZATION_SECONDS,
+) -> list[tuple[float, float]]:
+    """Keep the windows of sound that are short enough to be one vocalization.
+
+    A window shorter than the clip cutter keeps, or longer than
+    ``maximum_seconds`` (a music bed, an unbroken noise), is dropped.
+    """
+    return [
+        (start, end)
+        for start, end in sounding_windows
+        if _MINIMUM_WINDOW_SECONDS <= end - start <= maximum_seconds
+    ]
+
+
+def parse_silence_report(report_text: str) -> tuple[list[tuple[float, float]], float]:
+    """Read ``(silences, total seconds)`` from the ``silencedetect`` output of ffmpeg."""
+    total_seconds = 0.0
+    duration_match = _DURATION_PATTERN.search(report_text)
+    if duration_match:
+        hours, minutes, seconds = duration_match.groups()
+        total_seconds = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    silence_starts = [
+        float(match) for match in _SILENCE_START_PATTERN.findall(report_text)
+    ]
+    silence_ends = [float(match) for match in _SILENCE_END_PATTERN.findall(report_text)]
+    silences = list(zip(silence_starts, silence_ends, strict=False))
+    if len(silence_starts) > len(silence_ends):
+        # The recording ends inside a silence: ffmpeg reports no end for that silence.
+        silences.append((silence_starts[-1], total_seconds))
+    return silences, total_seconds
+
+
+async def short_vocalization_turns(audio_data_uri: str) -> list[dict[str, Any]]:
+    """Return the short stretches of sound of a recording as target turns.
+
+    Each turn is ``{"start", "end", "is_target": True}``, the shape
+    ``cut_target_turns_to_mp3_data_uri`` cuts. Returns an empty list when ffmpeg
+    fails; never raises.
+    """
+
+    def _detect() -> list[dict[str, Any]]:
+        source_path = _decode_to_temp_file(audio_data_uri)
+        try:
+            completed = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-hide_banner",
+                    "-nostdin",
+                    "-i",
+                    source_path,
+                    "-af",
+                    f"silencedetect=noise={SILENCE_THRESHOLD_DECIBELS}dB"
+                    f":d={MINIMUM_SILENCE_SECONDS}",
+                    "-f",
+                    "null",
+                    "-",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=300,
+                check=False,
+            )
+        finally:
+            try:
+                os.unlink(source_path)
+            except OSError:
+                pass
+        silences, total_seconds = parse_silence_report(completed.stderr or "")
+        if total_seconds <= 0:
+            return []
+        return [
+            {"start": start, "end": end, "is_target": True}
+            for start, end in short_vocalization_windows(
+                windows_between_silences(silences, total_seconds)
+            )
+        ]
+
+    try:
+        return await asyncio.to_thread(_detect)
+    except Exception as detection_error:  # noqa: BLE001 - never fail the upload
+        logger.warning("Could not read the short vocalizations: %s", detection_error)
+        return []
+
+
+def turns_within_seconds(
+    turns: list[dict[str, Any]], maximum_seconds: float
+) -> list[dict[str, Any]]:
+    """Return the leading turns whose summed length stays within ``maximum_seconds``."""
+    kept_turns: list[dict[str, Any]] = []
+    kept_seconds = 0.0
+    for start, end in target_windows(turns):
+        if kept_seconds + (end - start) > maximum_seconds:
+            break
+        kept_turns.append({"start": start, "end": end, "is_target": True})
+        kept_seconds += end - start
+    return kept_turns
 
 
 async def cut_target_turns_to_mp3_data_uri(

@@ -1926,6 +1926,12 @@ class GlobalContext:
         },
     )
 
+    voice_upload_instant_voice_clone_minimum_seconds: float = field(
+        default=10.0,
+        metadata={
+            "description": "Seconds of the avatar's own speech required before an instant voice clone is created from media the owner added in the Voice section. Lower than ELEVENLABS_INSTANT_VOICE_CLONE_MINIMUM_SECONDS because a Voice-section upload is the owner's statement that the recording is the avatar speaking. Env VOICE_UPLOAD_INSTANT_VOICE_CLONE_MINIMUM_SECONDS."
+        },
+    )
     elevenlabs_instant_voice_clone_target_seconds: float = field(
         default=120.0,
         metadata={

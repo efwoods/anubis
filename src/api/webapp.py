@@ -21192,8 +21192,7 @@ async def resolve_avatar_research_proposals(
 # the API reports. Each group lives under ``(creator_id, assistant_id, <group>)``
 # — the same namespaces ``load_consciousness`` reads every turn
 # (src/anubis/utils/nodes.py) and the conversational correction tools sweep
-# (identity_tools._correction_namespaces). Facts about the *user* live under
-# ``(assistant_id, user_id, "identity")`` and are deliberately not listed here.
+# (identity_tools._correction_namespaces).
 #
 # ``identity`` is a prefix: the media pipeline writes atomic facts under
 # ``(creator_id, assistant_id, "identity", <filename uuid5>)``, and a prefix
@@ -21209,6 +21208,29 @@ IDENTITY_FACT_GROUPS: dict[str, str] = {
 # ``identity`` namespace (so the avatar reads researched facts exactly like
 # uploaded ones) and marks each document with ``RESEARCH_FACT_SOURCE``, which
 # ``_identity_fact_row`` reports as the ``research`` group.
+
+# A sixth group is what the avatar has learned about the CALLER: the facts the
+# ``learn_user_fact`` tool writes under ``(assistant_id, user_id, "identity")``
+# and the chat announces as "Learned about you". The listing left the caller's
+# own facts out until 2026-12-13, so a conversation showed fourteen "Learned
+# about you" chips while the settings screen of the same avatar listed none of
+# the fourteen facts (production Bible avatar 246c3f9b).
+USER_FACT_LEARNED_FROM = "user"
+
+
+def _caller_user_fact_namespace(assistant_id: str, caller_user_id: str) -> tuple:
+    """The store namespace of the facts one avatar has learned about one caller."""
+    return (assistant_id, caller_user_id, "identity")
+
+
+def _learned_from_of_fact_namespace(
+    namespace: tuple, *, assistant_id: str, caller_user_id: str
+) -> str:
+    """The ``learned_from`` group of a namespace ``_owned_fact_namespace`` accepted."""
+    if namespace == _caller_user_fact_namespace(assistant_id, caller_user_id):
+        return USER_FACT_LEARNED_FROM
+    return IDENTITY_FACT_GROUPS[namespace[2]]
+
 
 _FACT_CONTEXT_TAG_PATTERN = re.compile(r"<FACT_CONTEXT>(.*?)</FACT_CONTEXT>", re.DOTALL)
 
@@ -21337,14 +21359,18 @@ def _identity_fact_sort_key(row: dict) -> str:
 async def list_avatar_identity_facts(
     assistant_id: str, current_user: dict = Depends(get_current_user)
 ):
-    """Everything the avatar has learned about its own identity, newest first.
+    """Everything the avatar has learned, newest first.
 
-    Five groups, reported as ``learned_from``: ``conversation`` (facts the owner
+    Six groups, reported as ``learned_from``: ``conversation`` (facts the owner
     told the avatar in chat), ``media`` (first-person biographical facts extracted
     from uploads), ``research`` (facts deep research verified on the web, which
     live in the same namespace as the media facts and are told apart by their
     ``source`` mark), ``analysis`` (derived traits such as beliefs and values),
-    and ``memory`` (episodic memories from the owner's own conversations).
+    ``memory`` (episodic memories from the owner's own conversations), and
+    ``user`` (the facts the avatar has learned about the caller, announced in
+    the chat as "Learned about you"). The ``user`` group is read under the
+    caller's own user id, so an administrator viewing another creator's avatar
+    sees the administrator's own facts and never the facts of another person.
 
     Only the creator of the avatar may read this — the same creator check
     ``/list_avatar_documents`` applies — so a visitor chatting with a public
@@ -21361,8 +21387,19 @@ async def list_avatar_identity_facts(
     # Researched facts share the media namespace and are counted under their own
     # name, so the settings screen can filter them apart.
     counts.setdefault("research", 0)
-    for namespace_group, learned_from in IDENTITY_FACT_GROUPS.items():
-        namespace = (creator_id, assistant_id, namespace_group)
+    counts.setdefault(USER_FACT_LEARNED_FROM, 0)
+    caller_user_id = current_user["identities"][0]["user_id"]
+    namespaces_to_list = [
+        ((creator_id, assistant_id, namespace_group), learned_from)
+        for namespace_group, learned_from in IDENTITY_FACT_GROUPS.items()
+    ]
+    namespaces_to_list.append(
+        (
+            _caller_user_fact_namespace(assistant_id, caller_user_id),
+            USER_FACT_LEARNED_FROM,
+        )
+    )
+    for namespace, learned_from in namespaces_to_list:
         try:
             items = await store.asearch(namespace, limit=1_000_000)
         except Exception as exc:
@@ -21383,12 +21420,14 @@ async def list_avatar_identity_facts(
 
 
 def _owned_fact_namespace(
-    namespace_value, *, creator_id: str, assistant_id: str
+    namespace_value, *, creator_id: str, assistant_id: str, caller_user_id: str
 ) -> tuple:
     """Validate a namespace the client sends back from the facts listing.
 
     The tuple must be one of the avatar's own fact groups under the creator's id,
-    so a caller cannot reach another avatar's rows by naming a different tuple.
+    or the namespace of the facts the avatar learned about the caller, so a
+    caller cannot reach another avatar's rows, or the facts of another person,
+    by naming a different tuple.
     """
     if not isinstance(namespace_value, (list, tuple)) or len(namespace_value) < 3:
         raise HTTPException(
@@ -21396,6 +21435,8 @@ def _owned_fact_namespace(
             detail="namespace must be the list returned by /avatar_identity_facts.",
         )
     namespace = tuple(str(part) for part in namespace_value)
+    if namespace == _caller_user_fact_namespace(assistant_id, caller_user_id):
+        return namespace
     if (
         namespace[0] != creator_id
         or namespace[1] != assistant_id
@@ -21409,10 +21450,13 @@ def _owned_fact_namespace(
 
 
 async def _load_owned_fact_item(
-    store, *, creator_id: str, assistant_id: str, body: dict
+    store, *, creator_id: str, assistant_id: str, caller_user_id: str, body: dict
 ) -> tuple[tuple, str, object]:
     namespace = _owned_fact_namespace(
-        body.get("namespace"), creator_id=creator_id, assistant_id=assistant_id
+        body.get("namespace"),
+        creator_id=creator_id,
+        assistant_id=assistant_id,
+        caller_user_id=caller_user_id,
     )
     key = str(body.get("key") or "").strip()
     if not key:
@@ -21439,7 +21483,11 @@ async def delete_avatar_identity_fact(
     body = body if isinstance(body, dict) else {}
     store = app.state.store
     namespace, key, _item = await _load_owned_fact_item(
-        store, creator_id=creator_id, assistant_id=assistant_id, body=body
+        store,
+        creator_id=creator_id,
+        assistant_id=assistant_id,
+        caller_user_id=current_user["identities"][0]["user_id"],
+        body=body,
     )
     await store.adelete(namespace, key)
     # load_consciousness reads these namespaces through a process-wide
@@ -21482,10 +21530,17 @@ async def update_avatar_identity_fact(
         raise HTTPException(status_code=400, detail="fact is required.")
 
     store = app.state.store
+    caller_user_id = current_user["identities"][0]["user_id"]
     namespace, key, item = await _load_owned_fact_item(
-        store, creator_id=creator_id, assistant_id=assistant_id, body=body
+        store,
+        creator_id=creator_id,
+        assistant_id=assistant_id,
+        caller_user_id=caller_user_id,
+        body=body,
     )
-    learned_from = IDENTITY_FACT_GROUPS[namespace[2]]
+    learned_from = _learned_from_of_fact_namespace(
+        namespace, assistant_id=assistant_id, caller_user_id=caller_user_id
+    )
     current_row = _identity_fact_row(item, learned_from=learned_from) or {}
 
     corrected_context = body.get("context")

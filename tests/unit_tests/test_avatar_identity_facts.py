@@ -236,6 +236,7 @@ async def test_the_creator_sees_every_group_and_only_real_facts(monkeypatch):
         "research": 0,
         "analysis": 1,
         "memory": 1,
+        "user": 0,
     }
     by_group = {row["learned_from"]: row for row in response["facts"]}
     assert set(by_group) == {"conversation", "media", "analysis", "memory"}
@@ -263,6 +264,8 @@ async def test_the_creator_sees_every_group_and_only_real_facts(monkeypatch):
         (CREATOR_ID, ASSISTANT_ID, "identity"),
         (CREATOR_ID, ASSISTANT_ID, "analysis"),
         (CREATOR_ID, ASSISTANT_ID, "memory"),
+        # The facts the avatar learned about the caller, under the caller's id.
+        (ASSISTANT_ID, CREATOR_ID, "identity"),
     ]
 
 
@@ -497,3 +500,109 @@ def test_the_fact_routes_require_assistant_id():
                 break
         else:
             raise AssertionError(f"route not registered: {method} /avatar_identity_facts")
+
+
+def _user_fact(user_id=CREATOR_ID, key="user-1", fact="I love my mom."):
+    """A fact the ``learn_user_fact`` tool stored about one person talking to the avatar."""
+    context = "Family matters to me too: I love my mom."
+    return _item(
+        (ASSISTANT_ID, user_id, "identity"),
+        key,
+        Document(
+            page_content=wrap_fact_with_context(fact, context),
+            metadata={
+                "user_id": user_id,
+                "assistant_id": ASSISTANT_ID,
+                "document_id": f"doc-{key}",
+                "fact_context": context,
+                "fact": fact,
+            },
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_facts_learned_about_the_caller_are_listed_as_the_user_group(
+    monkeypatch,
+):
+    """The chat shows "Learned about you"; the settings list must show the same fact."""
+    _install(
+        monkeypatch,
+        {"user_id": CREATOR_ID},
+        items=(
+            _conversation_fact(),
+            _user_fact(),
+            _user_fact(user_id=STRANGER_ID, key="user-2", fact="I live in Reno."),
+        ),
+    )
+
+    response = await webapp_module.list_avatar_identity_facts(
+        assistant_id=ASSISTANT_ID, current_user=_current_user(CREATOR_ID)
+    )
+
+    assert response["counts"]["user"] == 1
+    assert response["counts"]["conversation"] == 1
+    user_rows = [row for row in response["facts"] if row["learned_from"] == "user"]
+    assert [row["fact"] for row in user_rows] == ["I love my mom."]
+    assert user_rows[0]["context"] == "Family matters to me too: I love my mom."
+    assert user_rows[0]["namespace"] == [ASSISTANT_ID, CREATOR_ID, "identity"]
+    assert user_rows[0]["key"] == "user-1"
+    # A fact the avatar learned about another person is never listed.
+    assert all(row["fact"] != "I live in Reno." for row in response["facts"])
+
+
+@pytest.mark.asyncio
+async def test_the_caller_forgets_and_rewrites_a_fact_learned_about_the_caller(
+    monkeypatch,
+):
+    store = _install(
+        monkeypatch,
+        {"user_id": CREATOR_ID},
+        items=(_user_fact(), _user_fact(key="user-3", fact="I live in Boston.")),
+    )
+    user_namespace = [ASSISTANT_ID, CREATOR_ID, "identity"]
+
+    updated = await webapp_module.update_avatar_identity_fact(
+        request=_request(
+            {"namespace": user_namespace, "key": "user-3", "fact": "I live in Denver."}
+        ),
+        assistant_id=ASSISTANT_ID,
+        current_user=_current_user(CREATOR_ID),
+    )
+
+    assert updated["learned_from"] == "user"
+    assert updated["fact"] == "I live in Denver."
+    assert updated["corrected_from"] == "I live in Boston."
+    assert store.puts[-1][0] == tuple(user_namespace)
+
+    response = await webapp_module.delete_avatar_identity_fact(
+        request=_request({"namespace": user_namespace, "key": "user-1"}),
+        assistant_id=ASSISTANT_ID,
+        current_user=_current_user(CREATOR_ID),
+    )
+
+    assert response.status_code == 204
+    assert store.deleted == [(tuple(user_namespace), "user-1")]
+
+
+@pytest.mark.asyncio
+async def test_the_caller_may_not_reach_a_fact_learned_about_another_person(
+    monkeypatch,
+):
+    store = _install(
+        monkeypatch,
+        {"user_id": CREATOR_ID},
+        items=(_user_fact(user_id=STRANGER_ID, key="user-2"),),
+    )
+
+    with pytest.raises(webapp_module.HTTPException) as rejection:
+        await webapp_module.delete_avatar_identity_fact(
+            request=_request(
+                {"namespace": [ASSISTANT_ID, STRANGER_ID, "identity"], "key": "user-2"}
+            ),
+            assistant_id=ASSISTANT_ID,
+            current_user=_current_user(CREATOR_ID),
+        )
+
+    assert rejection.value.status_code == 403
+    assert store.deleted == []

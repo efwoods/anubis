@@ -12,7 +12,13 @@ How the trace tally works:
   model and tool calls made by the inbox poller, the mailbox IDLE watchers,
   scheduled reports, the sweepers, or the phone worker, is dropped before the
   trace leaves the process and takes no slot, so the monthly limit is spent
-  only on traces used to debug messages.
+  only on traces used to debug messages. The message-only rule holds whenever
+  ``LANGSMITH_TRACING`` is on, whatever ``LANGSMITH_MONTHLY_TRACE_LIMIT`` says.
+- ``LANGSMITH_MONTHLY_TRACE_LIMIT`` is safe when nobody sets the variable: an
+  unset, blank or unreadable ``LANGSMITH_MONTHLY_TRACE_LIMIT`` means
+  ``DEFAULT_MONTHLY_TRACE_LIMIT`` (5,000, the included traces of the Developer
+  plan). Only an explicit ``-1`` removes the cap, and an explicit ``-1`` still
+  sends message traces only.
 - Every run the langsmith client sends (a new run or an update to a run) passes
   through ``Client._filter_for_sampling``, keyed by the run's trace id. The
   trace tally wraps that filter. The first time a trace id is seen, the trace
@@ -56,6 +62,13 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 DEFAULT_LANGSMITH_ENDPOINT = "https://api.smith.langchain.com"
+# The cap when LANGSMITH_MONTHLY_TRACE_LIMIT is unset, blank or unreadable: the
+# included traces of the LangSmith Developer plan. On 2026-12-13 a blank
+# LANGSMITH_MONTHLY_TRACE_LIMIT meant "no limit and no message-only filter",
+# and the creation of a few avatars spent the whole 5,000-trace plan.
+DEFAULT_MONTHLY_TRACE_LIMIT = 5000
+# The one explicit setting of LANGSMITH_MONTHLY_TRACE_LIMIT that removes the cap.
+UNLIMITED_MONTHLY_TRACE_LIMIT = -1
 LANGSMITH_BILLING_PATH = "/api/v1/orgs/current/billing"
 LANGSMITH_GRANULAR_USAGE_PATH = "/api/v1/orgs/current/billing/granular-usage"
 # Trace ids remembered per process to route later runs of a trace to the first
@@ -340,11 +353,34 @@ def tracing_requested(context: Any) -> bool:
 
 
 def trace_limit_of(context: Any) -> int | None:
-    """Return LANGSMITH_MONTHLY_TRACE_LIMIT, or None when no limit is configured."""
+    """Return the monthly trace limit, or None only for an explicit -1 (no cap).
+
+    An unset, blank, non-integer or negative LANGSMITH_MONTHLY_TRACE_LIMIT
+    (other than -1) returns DEFAULT_MONTHLY_TRACE_LIMIT, so a missing or
+    mistyped setting can never mean unlimited traces.
+    """
     configured_limit = getattr(context, "langsmith_monthly_trace_limit", None)
-    if configured_limit in (None, ""):
+    if configured_limit is None or str(configured_limit).strip() == "":
+        return DEFAULT_MONTHLY_TRACE_LIMIT
+    try:
+        trace_limit = int(str(configured_limit).strip())
+    except ValueError:
+        logger.warning(
+            "LANGSMITH_MONTHLY_TRACE_LIMIT=%r is not an integer; the trace limit is %s.",
+            configured_limit,
+            DEFAULT_MONTHLY_TRACE_LIMIT,
+        )
+        return DEFAULT_MONTHLY_TRACE_LIMIT
+    if trace_limit == UNLIMITED_MONTHLY_TRACE_LIMIT:
         return None
-    return int(configured_limit)
+    if trace_limit < 0:
+        logger.warning(
+            "LANGSMITH_MONTHLY_TRACE_LIMIT=%s is negative and is not -1; the trace limit is %s.",
+            trace_limit,
+            DEFAULT_MONTHLY_TRACE_LIMIT,
+        )
+        return DEFAULT_MONTHLY_TRACE_LIMIT
+    return trace_limit
 
 
 def set_process_tracing(enabled: bool) -> None:
@@ -390,11 +426,13 @@ def is_message_trace(trace_id: str | None) -> bool:
         return trace_id in message_trace_ids
 
 
-def install_trace_tally_filter(trace_tally: TraceTally) -> bool:
+def install_trace_tally_filter(trace_tally: TraceTally | None) -> bool:
     """Wrap ``langsmith.Client._filter_for_sampling`` so every run passes the trace tally.
 
     A run whose trace is not a conversation message trace (``is_message_trace``)
-    is dropped without taking a slot.
+    is dropped without taking a slot. ``trace_tally=None`` (an explicit
+    LANGSMITH_MONTHLY_TRACE_LIMIT=-1) keeps the message-only rule and counts
+    nothing.
 
     Returns False when the langsmith release has no such method; the caller
     then turns tracing off, because the trace tally cannot see traces.
@@ -412,7 +450,7 @@ def install_trace_tally_filter(trace_tally: TraceTally) -> bool:
             run
             for run in sampled_runs
             if is_message_trace(trace_id := trace_id_of(run))
-            and trace_tally.admit_trace(trace_id)
+            and (trace_tally is None or trace_tally.admit_trace(trace_id))
         ]
 
     filter_through_trace_tally._original_filter = original_filter  # type: ignore[attr-defined]
@@ -537,6 +575,19 @@ async def run_trace_tally(context: Any) -> None:
         return
     trace_limit = trace_limit_of(context)
     if trace_limit is None:
+        # Explicit LANGSMITH_MONTHLY_TRACE_LIMIT=-1: no cap, and still message
+        # traces only.
+        if not install_trace_tally_filter(None):
+            logger.error(
+                "langsmith.Client._filter_for_sampling is missing in this langsmith "
+                "release; non-message traces cannot be dropped, so tracing is off for "
+                "this process."
+            )
+            set_process_tracing(False)
+            return
+        logger.warning(
+            "LANGSMITH_MONTHLY_TRACE_LIMIT=-1: LangSmith message traces are not capped."
+        )
         return
     trace_tally = TraceTally(
         postgres_uri=str(getattr(context, "async_postgres_store_uri", None) or ""),

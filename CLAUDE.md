@@ -265,6 +265,18 @@ Run inside the development API container (the store URI names `host.docker.inter
 - Building one avatar prompt costs about six seconds (the real retrieval, embedded on the processor), so the first run of 200 positions spends twenty minutes before any model call; the built prompts are cached until the store of the avatar changes.
 - Not built: retrieval of real exchanges by similarity to the guest turn, the check that the replay ranks variants like `POST /message` with `evaluation=true`, and the monologue form of the evaluation for a comedy special. `--avatar-speaker-alias Lex` (one transcript labels the host "Lex") is accepted by the corpus build and the corpus was not rebuilt with the alias, because a rebuild moves episodes between splits.
 
+### Conversation trace export (a conversation as JSON, read from Postgres, no LangSmith)
+
+`scripts/export_conversation_traces.py` (pure functions in `src/anubis/utils/evaluation/conversation_trace_export.py`) is the development tool for reading a conversation without the LangSmith website. The export reads the newest checkpoint of the thread (`AsyncPostgresSaver.aget_tuple`, no compiled graph, no embedding model), the `thread` table, the `store` table and `api_metrics`; the session is read-only, and the export makes no model call.
+
+- **Selection**: `--thread-id` (repeatable), or `--assistant-id` with `--user-id`, `--since`, `--until`, `--limit`. `--list` prints one line per conversation and writes nothing.
+- **One document per conversation** (`data/conversation_exports/<assistant_id>/<thread_id>.json`): `turns` (one per human message: the human message, the tool calls paired with the tool results, the reply, `response_metadata`; a hidden ambient observation is kept and flagged), `latest_system_message`, `store_records`, `api_metrics`. `--jsonl` adds `turns.jsonl`, one line per answered turn with the visible history, as evaluation input.
+- **The tool loop of a turn comes from `internal_thoughts`**: `think` appends the tool loop of a turn followed by the final reply, so a message of `internal_thoughts` whose id is the id of a reply in `messages` closes the tool loop of that reply (`internal_thoughts_by_reply_id`).
+- **Postgres keeps the system prompt of the newest turn only.** The system prompt of an earlier turn exists nowhere in the database; the export says so in `latest_system_message_note`.
+- **`store_records` answers "what does the avatar know about the person, and where is the fact stored"**: every row under `(user_id, assistant_id, ...)` and under `(assistant_id, user_id, "identity")` (the namespace of `learn_information_about_the_user`, assistant id first), grouped by namespace. The avatar content namespaces (`identity`, `quote`, `document`, `analysis`) are counted and left out unless `--include-avatar-content`.
+- Inline images and audio (`data:` addresses) are replaced by a short note unless `--keep-inline-media`.
+- Dev: `docker exec anubis-langgraph-api-dev-1 python scripts/export_conversation_traces.py --assistant-id <id> --list`. Production: `DEPLOY.md` section 8 (`--stdout` on the EC2 instance). `--postgres-uri` reads another database. Tests: `tests/unit_tests/test_conversation_trace_export.py`.
+
 ### Subgraphs (`src/subgraphs/`)
 
 | Subgraph                                | Purpose                                                                                                              |

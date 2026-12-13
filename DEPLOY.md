@@ -210,7 +210,23 @@ YouTube changes the player script often. When signed-in downloads fail again wit
 
 **Native packages are pinned.** `Dockerfile.anubis.base` pins `ffmpeg-7`, `libsndfile`, `libgomp` and `chromium` and ends the native section with a check that `ffmpeg`, `ffprobe`, `chromium` and `deno` start. The unpinned install of 2026-12-10 took builds that need glibc 2.44 on a base image with glibc 2.43, so `ffmpeg`, `ffprobe` and `chromium` could not start in production until the release of this section.
 
-## 8. Warnings
+## 8. Reading a production conversation (conversation trace export)
+
+`scripts/export_conversation_traces.py` reads a conversation from Postgres as JSON: the turns, the tool calls, the newest system prompt, and the store records the avatar holds about the person. The export is read-only and makes no model call. The production database is reachable only on the instance, so run the export inside the production API container and send the JSON to standard output:
+
+```bash
+# On the instance: list the conversations of an avatar.
+sudo docker compose -f docker-compose-prod.yml -f docker-compose-postgres.yml -f docker-compose-ec2.yml exec -T langgraph-api-prod \
+    python scripts/export_conversation_traces.py --assistant-id <assistant id> --list
+
+# One conversation as JSON (standard output; copy the file to the development machine with scp).
+sudo docker compose -f docker-compose-prod.yml -f docker-compose-postgres.yml -f docker-compose-ec2.yml exec -T langgraph-api-prod \
+    python scripts/export_conversation_traces.py --thread-id <thread id> --stdout > /tmp/<thread id>.json
+```
+
+Run both commands from `/opt/anubis`, with the same three compose files `scripts/deploy.sh` passes. The exported file holds the words of a real conversation: delete `/tmp/<thread id>.json` on the instance after the copy.
+
+## 9. Warnings
 
 - **Live Stripe writes on every deploy.** Every production `up` runs `stripe-provision --live`, which writes to the live Stripe account. Re-running `stripe-provision` changes nothing, so the writes are safe, but the writes happen on every deploy.
 - **Downtime.** Each deploy that changes the image recreates the production container: requests are refused from the recreate until the healthcheck passes. `dcrp.sh` runs `down` before `up` and is not used on the instance.

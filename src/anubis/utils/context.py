@@ -2880,7 +2880,7 @@ class GlobalContext:
     langsmith_monthly_trace_limit: int = field(
         default=None,
         metadata={
-            "description": "Billable LangSmith traces allowed per LangSmith billing period, counted across the whole LangSmith organization by the trace tally (src/anubis/utils/trace_tally.py). Every trace takes one slot from a shared Postgres tally as the trace is sent; once the tally reaches LANGSMITH_MONTHLY_TRACE_LIMIT, traces are dropped until LangSmith's billing period resets, and conversations continue untraced. Set LANGSMITH_MONTHLY_TRACE_LIMIT at or below the plan's included traces (Developer 5,000, Plus 10,000) so no trace is billed. Empty means no limit."
+            "description": "Billable LangSmith traces allowed per LangSmith billing period, counted across the whole LangSmith organization by the trace tally (src/anubis/utils/trace_tally.py). Every trace takes one slot from a shared Postgres tally as the trace is sent; once the tally reaches LANGSMITH_MONTHLY_TRACE_LIMIT, traces are dropped until LangSmith's billing period resets, and conversations continue untraced. Set LANGSMITH_MONTHLY_TRACE_LIMIT at or below the plan's included traces (Developer 5,000, Plus 10,000) so no trace is billed. Unset or blank means 5000 (never unlimited); only an explicit -1 removes the cap. Whatever the limit, only conversation message traces are sent."
         },
     )
 

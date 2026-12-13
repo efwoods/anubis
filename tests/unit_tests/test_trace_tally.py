@@ -207,3 +207,71 @@ def test_the_api_key_fingerprint_never_contains_the_key():
     fingerprint = trace_tally_module.api_key_fingerprint_of(Context())
     assert len(fingerprint) == 16
     assert "secret" not in fingerprint
+
+
+def context_with_trace_limit(configured_limit):
+    class Context:
+        langsmith_tracing = "true"
+        langsmith_monthly_trace_limit = configured_limit
+        async_postgres_store_uri = "postgresql://unused"
+
+    return Context()
+
+
+def test_an_unset_blank_or_unreadable_trace_limit_is_five_thousand():
+    for configured_limit in (None, "", "   ", "plenty", -2, "-7"):
+        assert (
+            trace_tally_module.trace_limit_of(
+                context_with_trace_limit(configured_limit)
+            )
+            == 5000
+        )
+
+
+def test_only_an_explicit_minus_one_removes_the_trace_limit():
+    assert trace_tally_module.trace_limit_of(context_with_trace_limit(-1)) is None
+    assert trace_tally_module.trace_limit_of(context_with_trace_limit("-1")) is None
+    assert trace_tally_module.trace_limit_of(context_with_trace_limit("250")) == 250
+    assert trace_tally_module.trace_limit_of(context_with_trace_limit(0)) == 0
+
+
+def test_an_unset_trace_limit_installs_the_filter_with_a_five_thousand_trace_tally(
+    monkeypatch,
+):
+    import asyncio
+
+    installed_trace_tallies: list = []
+
+    def record_installed_trace_tally(trace_tally):
+        installed_trace_tallies.append(trace_tally)
+        # False ends run_trace_tally before any Postgres or LangSmith call.
+        return False
+
+    monkeypatch.setattr(
+        trace_tally_module, "install_trace_tally_filter", record_installed_trace_tally
+    )
+    monkeypatch.setattr(trace_tally_module, "set_process_tracing", lambda enabled: None)
+    asyncio.run(trace_tally_module.run_trace_tally(context_with_trace_limit(None)))
+    assert len(installed_trace_tallies) == 1
+    assert installed_trace_tallies[0].trace_limit == 5000
+
+
+def test_an_unlimited_trace_limit_still_sends_message_traces_only(monkeypatch):
+    import asyncio
+
+    import langsmith
+
+    class FakeClient:
+        def _filter_for_sampling(self, runs):
+            return list(runs)
+
+    monkeypatch.setattr(langsmith, "Client", FakeClient)
+    asyncio.run(trace_tally_module.run_trace_tally(context_with_trace_limit(-1)))
+    trace_tally_module.allow_message_trace("unlimited-message-trace")
+    sent_runs = FakeClient()._filter_for_sampling(
+        [
+            {"id": "avatar-creation-root", "trace_id": "avatar-creation-trace"},
+            {"id": "message-root", "trace_id": "unlimited-message-trace"},
+        ]
+    )
+    assert [run["id"] for run in sent_runs] == ["message-root"]

@@ -1079,3 +1079,90 @@ def test_indexed_documents_are_still_skipped():
     ]
 
     assert indexed_namespace_filenames(rows) == {"talk-key"}
+
+
+# ---------------------------------------------------------------------------
+# A batch that added nothing is reported as failed
+# ---------------------------------------------------------------------------
+
+
+class _ScriptedCompiled:
+    """Yields the stream items scripted for the filename of the media item."""
+
+    def __init__(self, stream_items_by_filename: dict):
+        self._stream_items_by_filename = stream_items_by_filename
+
+    async def astream(self, graph_input, **_kwargs):
+        filename = graph_input["media_files"][0]["filename"]
+        for mode, payload in self._stream_items_by_filename[filename]:
+            yield (("ns",), mode, payload)
+
+
+_REFUSED_ITEM = [
+    (
+        "custom",
+        {
+            "type": "media_progress",
+            "stage": "item_error",
+            "error": "Error code: 429 - You have no credits remaining.",
+        },
+    ),
+    (
+        "custom",
+        {"type": "media_progress", "stage": "converting_complete", "indexed": 0},
+    ),
+]
+_STORED_ITEM = [
+    (
+        "custom",
+        {"type": "media_progress", "stage": "converting_complete", "indexed": 2},
+    ),
+]
+_UNSTORED_ITEM = [
+    *_STORED_ITEM,
+    (
+        "updates",
+        {"index_docs": {"failed_to_index_files": [{"error": "store unavailable"}]}},
+    ),
+]
+
+
+async def _run_scripted_batch(monkeypatch, stream_items_by_filename):
+    compiled = _ScriptedCompiled(stream_items_by_filename)
+    monkeypatch.setattr(
+        pme, "workflow", SimpleNamespace(compile=lambda store=None: compiled)
+    )
+    registry: dict = {}
+    master = create_master_job(registry, "u", "a")
+    items = _batch_of(registry, master, list(stream_items_by_filename))
+    for item in items:
+        item["media_file"]["filename"] = item["child"].filename
+    await run_batch_media_job(
+        master, items, {"configurable": {}}, store=None, context=None, concurrency=2
+    )
+    return master
+
+
+@pytest.mark.asyncio
+async def test_batch_with_every_item_refused_is_an_error(monkeypatch):
+    master = await _run_scripted_batch(monkeypatch, {"wiki": _REFUSED_ITEM})
+    assert master.status == "error"
+    assert "credit" in master.error
+    assert master.result["items_error"] == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_with_one_stored_item_still_completes(monkeypatch):
+    master = await _run_scripted_batch(
+        monkeypatch, {"wiki": _REFUSED_ITEM, "notes": _STORED_ITEM}
+    )
+    assert master.status == "completed"
+    assert master.result["items_completed"] == 1
+    assert master.result["items_error"] == 1
+
+
+@pytest.mark.asyncio
+async def test_documents_the_store_refused_are_an_error(monkeypatch):
+    master = await _run_scripted_batch(monkeypatch, {"wiki": _UNSTORED_ITEM})
+    assert master.status == "error"
+    assert "store unavailable" in master.error

@@ -655,6 +655,31 @@ def test_admin_bypass_matches_the_identities_id():
     assert is_admin_metering_bypass(anonymous_shaped_admin, _ADMIN_USER_ID)
 
 
+def test_admin_bypass_matches_the_prefixed_auth0_user_id():
+    # The shape of the administrator account in production: a prefixed user_id
+    # against the bare ADMIN_USER_ID.
+    administrator = {
+        "user_id": f"auth0|{_ADMIN_USER_ID}",
+        "identities": [{"user_id": _ADMIN_USER_ID}],
+    }
+    assert is_admin_metering_bypass(administrator, _ADMIN_USER_ID)
+    assert is_admin_metering_bypass(administrator, f"auth0|{_ADMIN_USER_ID}")
+    assert not is_admin_metering_bypass({"user_id": "auth0|other"}, _ADMIN_USER_ID)
+    assert not is_admin_metering_bypass({"user_id": "auth0|"}, "")
+
+
+def test_verified_administrator_email_skips_enforcement():
+    context = _BypassContext(dev="FALSE")
+    context.admin_account_email = "administrator@example.com"
+    account = {"user_id": "auth0|recreated", "email": "Administrator@example.com"}
+    assert resolve_metering_bypass(
+        {**account, "email_verified": True}, context
+    ).skips_enforcement
+    assert not resolve_metering_bypass(
+        {**account, "email_verified": False}, context
+    ).skips_enforcement
+
+
 def test_non_admin_users_never_bypass():
     assert not is_admin_metering_bypass({"user_id": "someone-else"}, _ADMIN_USER_ID)
     anonymous_user = {"identities": [{"user_id": "hashed-ip-identifier"}]}

@@ -75,6 +75,7 @@ VENDOR_CREDIT_EXHAUSTED_MARKERS = (
     "insufficient credits",
     "insufficient_credits",
     "out of credits",
+    "no credits remaining",
 )
 
 # A refused vendor key is not an empty credit balance. The stream and speech

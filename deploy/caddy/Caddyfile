@@ -1,0 +1,21 @@
+# Caddy configuration for the production EC2 instance (docs/EC2_WITHOUT_TUNNEL.md).
+# Install at /etc/caddy/Caddyfile.
+#
+# Only api.neuralnexus.site is served by Caddy: browsers reach the production API
+# directly, so an upload is not capped at the 100 MB request body limit of the
+# Cloudflare proxy. checkout-api.neuralnexus.site stays on the Cloudflare tunnel
+# (deploy/cloudflared/config.yml) and is deliberately absent from this file.
+
+api.neuralnexus.site {
+	request_body {
+		# Largest upload accepted. The production API reads each uploaded file
+		# whole into memory, so the limit is sized to the memory of the EC2
+		# instance (docs/EC2_WITHOUT_TUNNEL.md, "Memory warning").
+		max_size 500MB
+	}
+	reverse_proxy localhost:8124 {
+		# Forward every server-sent event of POST /message/{assistant_id} and
+		# GET /media_job/{job_id}/progress immediately instead of buffering.
+		flush_interval -1
+	}
+}

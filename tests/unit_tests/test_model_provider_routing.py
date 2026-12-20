@@ -97,6 +97,9 @@ def test_vendor_credit_is_exhausted_matches_known_refusals():
     assert model_module.vendor_credit_is_exhausted(
         RuntimeError("insufficient_quota")
     )
+    assert model_module.vendor_credit_is_exhausted(
+        RuntimeError("Error code: 429 - You have no credits remaining.")
+    )
     assert not model_module.vendor_credit_is_exhausted(RuntimeError("rate limited"))
 
 

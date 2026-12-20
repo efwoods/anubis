@@ -387,17 +387,35 @@ def is_admin_metering_bypass(
     posture: leave ``ADMIN_METERING_BYPASS_IDENTIFIERS`` unset there, because
     any identifier on this list is an unmetered, unenforced requester.
     """
-    bypass_identifiers = parse_metering_bypass_identifiers(
-        additional_bypass_identifiers
-    )
-    if admin_user_id:
-        bypass_identifiers = bypass_identifiers | {str(admin_user_id).casefold()}
-    if not bypass_identifiers:
-        return False
     metering_user_id = resolve_metering_user_id(user)
     if metering_user_id is None:
         return False
-    return metering_user_id.casefold() in bypass_identifiers
+    # ``ADMIN_USER_ID`` holds the bare subject while an Auth0 account carries
+    # ``auth0|<subject>``, so both identifiers are compared without the
+    # identity-provider prefix.
+    administrator_subject = _subject_without_identity_provider(admin_user_id)
+    if administrator_subject and administrator_subject == (
+        _subject_without_identity_provider(metering_user_id)
+    ):
+        return True
+    return metering_user_id.casefold() in parse_metering_bypass_identifiers(
+        additional_bypass_identifiers
+    )
+
+
+def _subject_without_identity_provider(user_id: Any) -> str:
+    """Return ``user_id`` without an identity-provider prefix such as ``auth0|``."""
+    return str(user_id or "").strip().split("|")[-1].casefold()
+
+
+def _has_verified_administrator_email(
+    user: Mapping[str, Any] | None, admin_account_email: str | None
+) -> bool:
+    """Return whether ``user`` holds the verified ``ADMIN_ACCOUNT_EMAIL`` address."""
+    administrator_email = str(admin_account_email or "").strip().casefold()
+    if not administrator_email or not user or user.get("email_verified") is not True:
+        return False
+    return str(user.get("email") or "").strip().casefold() == administrator_email
 
 
 def is_dev_metered_enforcement_bypass(
@@ -508,9 +526,9 @@ def is_unrestricted_metered_account(
       ``identities[0]["user_id"]``.
 
     Accepting both user-id spellings is not defensive clutter: the two forms are
-    already live side by side, and mixing them is what has kept
-    ``is_admin_metering_bypass`` from ever matching the configured
-    ``admin_user_id``.
+    already live side by side, and comparing the two forms directly kept
+    ``is_admin_metering_bypass`` from matching the configured ``admin_user_id``
+    until 2026-12-15.
 
     Anonymous requesters are excluded outright. An anonymous requester carries no
     email address and a per-request identity; the exemptions written for
@@ -669,6 +687,8 @@ def resolve_metering_bypass(
         user,
         context.admin_user_id,
         context.admin_metering_bypass_identifiers,
+    ) or _has_verified_administrator_email(
+        user, getattr(context, "admin_account_email", None)
     ):
         return MeteringBypass(skips_enforcement=True, skips_metering_writes=True)
     if is_dev_metered_enforcement_bypass(

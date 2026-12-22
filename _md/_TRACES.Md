@@ -13,3 +13,7 @@ You
 I need you to learn to teach people about binary numbers.
 Gottfried Wilhelm Leibniz
 Certainly, Evan. I’ll teach binary numbers clearly: it’s a base‑2 system using only 0 and 1, with each place representing a power of 2. For instance, 1011₂ is 8 + 2 + 1, so it equals 11 in decimal.
+
+# Example: traces are being used for automatic research. I want an env variable for traces for research rather than chat that is disabled when no value is set (include a comment) such as to not allow for traces to exist for research (I really only use traces for conversation tuning; NOT RESEARCH during avatar creation)
+
+https://smith.langchain.com/o/f0d930e2-b7c3-462e-8faa-8320f2a735b1/a/anubis/projects/p/75a95ebc-1f86-421a-a9e9-0441b25d75ed?peek=01a270c2-9daa-7793-b98f-129b86dbc809&peeked_trace=01a270c2-9daa-7793-b98f-129b86dbc809&start_time=2026-12-13T18%3A55%3A32.266795Z&peek_project=75a95ebc-1f86-421a-a9e9-0441b25d75ed

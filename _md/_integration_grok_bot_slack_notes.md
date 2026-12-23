@@ -140,3 +140,7 @@ Hey, Evan! Good to see you again.
 :slightly_smiling_face:
 🙂
 Do you remember watching Neuralink Demo’s together?
+
+---
+
+# The slack bot does not import the picture of the avatar.

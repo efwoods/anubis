@@ -22,6 +22,7 @@ Run inside the API container (the store URI names ``host.docker.internal``):
     --only <place_key>   generate one place (repeatable)
     --force              generate a place again even when an image is stored
     --save-directory D   also write each generated picture to directory D for review
+    --xai-api-key KEY    bearer key of the xAI API, for a machine where XAI_API_KEY is not set
 """
 
 from __future__ import annotations
@@ -62,6 +63,12 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("--only", action="append", default=[], metavar="PLACE_KEY")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--save-directory", default=None)
+    parser.add_argument(
+        "--xai-api-key",
+        default=None,
+        metavar="KEY",
+        help="Bearer key of the xAI API. Takes precedence over XAI_API_KEY.",
+    )
     return parser.parse_args()
 
 
@@ -238,7 +245,16 @@ async def bootstrap(arguments: argparse.Namespace) -> int:
     from src.anubis.utils.elf_travel.service import switch_portrait_to_place
     from src.anubis.utils.media_generation import xai_client
 
+    xai_api_key_argument = (arguments.xai_api_key or "").strip()
+    if xai_api_key_argument:
+        # Every GlobalContext built during the run reads XAI_API_KEY from the
+        # process environment, so the key of the command line is placed there.
+        os.environ["XAI_API_KEY"] = xai_api_key_argument
     global_context = GlobalContext()
+    if not arguments.dry_run and not str(global_context.xai_api_key or "").strip():
+        raise SystemExit(
+            "No xAI API key: pass --xai-api-key KEY or set XAI_API_KEY."
+        )
     assistant_id = arguments.assistant_id.strip()
     locations = selected_locations(arguments.only)
 

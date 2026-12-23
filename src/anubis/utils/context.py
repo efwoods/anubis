@@ -1648,6 +1648,45 @@ class GlobalContext:
 
     """ </Emotion media generation (xAI images and idle-loop videos)> """
 
+    """ <Elf travel (one avatar at a different wonder each day of December)> """
+
+    elf_travel_enabled: str = field(
+        default="FALSE",
+        metadata={
+            "description": "Whether the Elf travel feature runs: during December the avatar named by ELF_TRAVEL_ASSISTANT_ID stands at one random wonder each day (portrait and map pin) and at Santa Claus Village during the night and during every other month. No other avatar is affected. Env ELF_TRAVEL_ENABLED."
+        },
+    )
+
+    elf_travel_assistant_id: str = field(
+        default=None,
+        metadata={
+            "description": "Assistant identifier of the one avatar the Elf travel feature moves. The place images of the avatar are created once by scripts/bootstrap_elf_travel_locations.py. Leaving the identifier unset disables the Elf travel feature. Env ELF_TRAVEL_ASSISTANT_ID."
+        },
+    )
+
+    elf_travel_time_zone: str = field(
+        default="America/New_York",
+        metadata={
+            "description": "Time zone of the single travel clock that decides the day, the month and the daylight hours of the Elf travel feature for every visitor. Daylight saving follows the zone. Env ELF_TRAVEL_TIME_ZONE."
+        },
+    )
+
+    elf_travel_day_start_hour: int = field(
+        default=7,
+        metadata={
+            "description": "Hour (0 to 23) on the travel clock at which the Elf avatar arrives at the wonder of the day during December. Env ELF_TRAVEL_DAY_START_HOUR."
+        },
+    )
+
+    elf_travel_day_end_hour: int = field(
+        default=19,
+        metadata={
+            "description": "Hour (1 to 24) on the travel clock at which the Elf avatar returns to Santa Claus Village during December. Env ELF_TRAVEL_DAY_END_HOUR."
+        },
+    )
+
+    """ </Elf travel (one avatar at a different wonder each day of December)> """
+
     """ <Remote URL fetching> """
 
     url_fetch_allow_private_hosts: str = field(

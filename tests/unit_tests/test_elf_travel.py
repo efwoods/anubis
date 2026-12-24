@@ -403,7 +403,7 @@ def test_opening_is_never_returned_for_another_avatar_or_another_month():
     run(scenario())
 
 
-def test_a_visitor_who_already_talked_today_is_not_greeted():
+def test_a_visitor_who_talked_before_being_greeted_is_greeted_once():
     async def scenario():
         store = FakeStore()
         context = travel_context()
@@ -414,6 +414,17 @@ def test_a_visitor_who_already_talked_today_is_not_greeted():
                 store, context, now=morning, thread_id="thread-1", thread_is_new=False, **arguments
             )
             is None
+        )
+        assert (
+            await claim_elf_travel_opening(store, context, now=morning, **arguments)
+            == ELF_TRAVEL_OPENING_MESSAGE
+        )
+        # The greeting still reaches the next new thread, so it survives a reload.
+        assert (
+            await record_elf_travel_turn(
+                store, context, now=morning, thread_id="thread-2", thread_is_new=True, **arguments
+            )
+            == ELF_TRAVEL_OPENING_MESSAGE
         )
         assert await claim_elf_travel_opening(store, context, now=morning, **arguments) is None
 

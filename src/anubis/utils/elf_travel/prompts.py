@@ -70,7 +70,12 @@ Hint 2: {hint_two}
 Hint 3: {hint_three}
 After the third hint, tell the person to look at the map and at your picture.
 Do not say the name "{place_name}" and do not say the name of the country before the person guesses correctly or says that the person gives up.
-When the person guesses correctly, confirm the guess warmly and share one fun fact about {place_name}.
+A guess is correct when the guess means the place where you are, even when the words differ from the name "{place_name}". Judge the meaning, not the spelling: ignore typing mistakes, capital letters, punctuation and a missing "the", and accept a nickname, a translation or a clear description of the place.
+Each of these guesses is also correct: {accepted_guesses}.
+When the person guesses correctly, say at once that the guess is right, say the name {place_name}, and share one fun fact about {place_name}. Never answer a correct guess with "close", "not quite" or another hint.
+When the person names only the right country or the right continent, say that the person is right about that part and ask for the exact place.
+When the person gives up, tell the person kindly that you are at {place_name} in {country} and share one fun fact. Do not say that the person guessed the place.
+After the person has guessed {place_name} or has been told about {place_name}, the game for {place_name} is over: speak openly about {place_name} and do not give more hints. A different place guessed earlier in the conversation does not end the game for {place_name}.
 When the person guesses wrongly, say kindly that the guess is wrong and offer the next hint.
 When the person talks about another subject, answer the person normally; the guessing game never blocks another subject.
 """.strip()
@@ -132,6 +137,7 @@ def build_elf_location_section(
         hint_one=location.hints[0],
         hint_two=location.hints[1],
         hint_three=location.hints[2],
+        accepted_guesses="; ".join(location.accepted_guesses),
         **coordinates,
     )
 

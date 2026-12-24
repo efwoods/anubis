@@ -369,15 +369,20 @@ async def claim_elf_travel_opening(
     """Return the opening message once per visitor per travel-clock day.
 
     ``None`` when the avatar is not the Elf avatar, the month is not December,
-    or the visitor has already been greeted by, or has already talked to, the
-    Elf avatar today.
+    or the visitor has already been greeted by the Elf avatar today. A visitor
+    who talked to the Elf avatar before being greeted is still greeted (Evan,
+    2026-12-23).
     """
     settings = elf_travel_settings(context)
     instant = now or datetime.now(UTC)
     if not visitor_user_id or not _opening_applies(settings, assistant_id, instant):
         return None
     local_date = travel_clock_date(instant, settings).isoformat()
-    if await read_opening_record(store, visitor_user_id, assistant_id, local_date):
+    opening_record = (
+        await read_opening_record(store, visitor_user_id, assistant_id, local_date)
+        or {}
+    )
+    if opening_record.get("opening_sent"):
         return None
     await write_opening_record(
         store,
@@ -385,6 +390,7 @@ async def claim_elf_travel_opening(
         assistant_id,
         local_date,
         {
+            **opening_record,
             "opening_sent": True,
             "thread_id": None,
             "claimed_at": instant.astimezone(UTC).isoformat(),

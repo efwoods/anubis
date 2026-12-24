@@ -49,7 +49,7 @@ A random daily location is chosen and updated every day. This updates the refere
 - One avatar only: `7312b6f8-2d8e-4917-bf69-aed939e1aef8`, named by `ELF_TRAVEL_ASSISTANT_ID`.
 - One clock for every visitor for now: `America/New_York` (`ELF_TRAVEL_TIME_ZONE`), daylight 07:00 to 19:00 (`ELF_TRAVEL_DAY_START_HOUR`, `ELF_TRAVEL_DAY_END_HOUR`). A clock per visitor location is future work.
 - The image and the map pin change together and the pin is live.
-- The opening message, once per visitor per day, at the start of a new conversation: "Can you guess where in the world I am? Look at the map for the answer! and try to guess by asking for hints and using my picture!". A visitor who has already talked to the Elf avatar that day is not greeted.
+- The opening message, once per visitor per day, the first time the visitor selects the Elf avatar or starts a new conversation: "Can you guess where in the world I am? Look at the map for the answer! and try to guess by asking for hints and using my picture!". A visitor who talked to the Elf avatar before being greeted is still greeted.
 - In December the conversation suggestions of the Elf avatar are three hint requests.
 
 Code: `src/anubis/utils/elf_travel/`, `scripts/bootstrap_elf_travel_locations.py`, `tests/unit_tests/test_elf_travel.py`; frontend `src/services/elfTravelOpening.js`. See the "Elf travel" section of `CLAUDE.md`.

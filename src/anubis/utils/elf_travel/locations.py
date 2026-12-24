@@ -36,6 +36,8 @@ class ElfTravelLocation:
     wonder_list: str
     scene_description: str
     hints: tuple[str, str, str]
+    # Other names a person may say for the place; each one is a correct guess.
+    accepted_guesses: tuple[str, ...]
 
 
 SANTA_CLAUS_VILLAGE = ElfTravelLocation(
@@ -54,6 +56,15 @@ SANTA_CLAUS_VILLAGE = ElfTravelLocation(
         "Snow lies everywhere around me and the sun barely rises in December.",
         "I am standing right on the Arctic Circle, in the north of Europe.",
         "Reindeer live here, and children from all over the world send letters here.",
+    ),
+    accepted_guesses=(
+        "Santa's Workshop",
+        "Santa Claus's Workshop",
+        "Santa's Village",
+        "Santa's house",
+        "Santa's home",
+        "Rovaniemi",
+        "Lapland",
     ),
 )
 
@@ -76,6 +87,11 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "Soldiers once walked along the top of the structure under my feet.",
             "The structure under my feet is a wall thousands of kilometres long.",
         ),
+        accepted_guesses=(
+            "the Great Wall",
+            "the Chinese wall",
+            "Mutianyu",
+        ),
     ),
     ElfTravelLocation(
         place_key="chichen_itza",
@@ -93,6 +109,12 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "The Maya people built the city around me.",
             "A step-pyramid called El Castillo stands behind me.",
         ),
+        accepted_guesses=(
+            "Chichen Itza",
+            "El Castillo",
+            "the Temple of Kukulcán",
+            "the Mayan pyramid in Mexico",
+        ),
     ),
     ElfTravelLocation(
         place_key="petra",
@@ -109,6 +131,11 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I am in a desert in the Middle East.",
             "I walked through a narrow canyon to get here.",
             "The building behind me was carved straight into a rose-red cliff.",
+        ),
+        accepted_guesses=(
+            "the Treasury",
+            "Al-Khazneh",
+            "the rose city",
         ),
     ),
     ElfTravelLocation(
@@ -128,6 +155,11 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "The Inca people built the stone city around me.",
             "The mountains around me are the Andes, and llamas walk on the terraces.",
         ),
+        accepted_guesses=(
+            "Macchu Pichu",
+            "the lost city of the Incas",
+            "the Inca city in Peru",
+        ),
     ),
     ElfTravelLocation(
         place_key="christ_the_redeemer",
@@ -146,6 +178,12 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "December is summer here, and people speak Portuguese.",
             "A giant white statue with open arms stands behind me.",
         ),
+        accepted_guesses=(
+            "Cristo Redentor",
+            "the Jesus statue in Brazil",
+            "Corcovado",
+            "Rio de Janeiro",
+        ),
     ),
     ElfTravelLocation(
         place_key="colosseum",
@@ -163,6 +201,12 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "Gladiators once fought inside the building behind me.",
             "The building behind me is a stone amphitheatre in Rome.",
         ),
+        accepted_guesses=(
+            "the Coliseum",
+            "the Roman arena",
+            "the Flavian Amphitheatre",
+            "Rome",
+        ),
     ),
     ElfTravelLocation(
         place_key="taj_mahal",
@@ -179,6 +223,10 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I am in South Asia.",
             "An emperor built the building behind me in memory of the wife of the emperor.",
             "The building behind me is white marble with one great dome and four towers.",
+        ),
+        accepted_guesses=(
+            "the Taj",
+            "Agra",
         ),
     ),
     # Seven Wonders of the Natural World
@@ -199,6 +247,11 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "The wonder I came to see is in the sky, not on the ground.",
             "Green ribbons of light are dancing above me.",
         ),
+        accepted_guesses=(
+            "the northern lights",
+            "the polar lights",
+            "Tromsø",
+        ),
     ),
     ElfTravelLocation(
         place_key="grand_canyon",
@@ -215,6 +268,10 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I am in North America, in a dry place with red rock.",
             "A river spent millions of years carving the ground in front of me.",
             "I am on the rim of a canyon in Arizona more than a mile deep.",
+        ),
+        accepted_guesses=(
+            "the Grand Canyon in Arizona",
+            "the Colorado River canyon",
         ),
     ),
     ElfTravelLocation(
@@ -234,6 +291,10 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "The wonder around me is mostly under water.",
             "The wonder around me is the largest coral reef system on Earth.",
         ),
+        accepted_guesses=(
+            "the Barrier Reef",
+            "the coral reef in Australia",
+        ),
     ),
     ElfTravelLocation(
         place_key="harbor_of_rio_de_janeiro",
@@ -250,6 +311,12 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I am beside the sea in South America.",
             "Granite peaks rise straight out of the water around me.",
             "One of the peaks beside the bay is called Sugarloaf Mountain.",
+        ),
+        accepted_guesses=(
+            "Rio de Janeiro",
+            "Rio",
+            "Guanabara Bay",
+            "Sugarloaf Mountain",
         ),
     ),
     ElfTravelLocation(
@@ -269,6 +336,12 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "The mountains around me are the Himalayas.",
             "The peak behind me is the highest point on Earth.",
         ),
+        accepted_guesses=(
+            "Everest",
+            "Sagarmatha",
+            "Chomolungma",
+            "the highest mountain in the world",
+        ),
     ),
     ElfTravelLocation(
         place_key="paricutin",
@@ -285,6 +358,11 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I am in North America, standing on black rock.",
             "The mountain behind me did not exist one hundred years ago.",
             "The mountain behind me is a volcano that grew out of a cornfield in 1943.",
+        ),
+        accepted_guesses=(
+            "Paricutin",
+            "the Paricutin volcano",
+            "the volcano in the Mexican cornfield",
         ),
     ),
     ElfTravelLocation(
@@ -304,6 +382,10 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "The local name of the wonder behind me means the smoke that thunders.",
             "The Zambezi River drops more than one hundred metres behind me.",
         ),
+        accepted_guesses=(
+            "Mosi-oa-Tunya",
+            "the Zambezi waterfall",
+        ),
     ),
     # Seven Wonders of the Ancient World
     ElfTravelLocation(
@@ -321,6 +403,13 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I am in Africa, at the edge of a desert.",
             "The wonder behind me is the only ancient wonder still standing.",
             "A pharaoh named Khufu was buried inside the wonder behind me.",
+        ),
+        accepted_guesses=(
+            "the pyramids",
+            "the Egyptian pyramids",
+            "the Pyramid of Khufu",
+            "the Pyramid of Cheops",
+            "Giza",
         ),
     ),
     ElfTravelLocation(
@@ -340,6 +429,10 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I travelled back in time to see a wonder nobody has ever found.",
             "The wonder around me is a garden growing on high terraces in an ancient city.",
         ),
+        accepted_guesses=(
+            "the Hanging Gardens",
+            "Babylon",
+        ),
     ),
     ElfTravelLocation(
         place_key="statue_of_zeus_at_olympia",
@@ -357,6 +450,11 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I am in southern Europe, and I travelled back in time.",
             "The first Olympic Games were held in the town around me.",
             "A giant seated god made of gold and ivory is behind me.",
+        ),
+        accepted_guesses=(
+            "the Zeus statue",
+            "the Temple of Zeus",
+            "Olympia",
         ),
     ),
     ElfTravelLocation(
@@ -376,6 +474,11 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "The building behind me has more than one hundred marble columns.",
             "The building behind me is a temple for the Greek goddess of the hunt, at Ephesus.",
         ),
+        accepted_guesses=(
+            "the Artemision",
+            "the Temple of Diana",
+            "Ephesus",
+        ),
     ),
     ElfTravelLocation(
         place_key="mausoleum_at_halicarnassus",
@@ -393,6 +496,12 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I am on a warm coast, and I travelled back in time.",
             "The building behind me is a tomb, and the word for a grand tomb comes from the king buried here.",
             "The king buried behind me was named Mausolus.",
+        ),
+        accepted_guesses=(
+            "the Mausoleum",
+            "the Tomb of Mausolus",
+            "Halicarnassus",
+            "Bodrum",
         ),
     ),
     ElfTravelLocation(
@@ -412,6 +521,11 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "A bronze giant stands beside the harbour behind me.",
             "The bronze giant behind me shows the sun god Helios on a Greek island.",
         ),
+        accepted_guesses=(
+            "the Colossus",
+            "the Helios statue",
+            "Rhodes",
+        ),
     ),
     ElfTravelLocation(
         place_key="lighthouse_of_alexandria",
@@ -429,6 +543,11 @@ ELF_TRAVEL_LOCATIONS: tuple[ElfTravelLocation, ...] = (
             "I am beside the Mediterranean Sea, and I travelled back in time.",
             "The tower behind me guides ships into a harbour at night.",
             "The tower behind me stands in a city in Egypt named after Alexander the Great.",
+        ),
+        accepted_guesses=(
+            "the Pharos",
+            "the Alexandria lighthouse",
+            "Alexandria",
         ),
     ),
 )

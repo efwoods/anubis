@@ -478,6 +478,18 @@ def test_location_section_carries_hints_and_the_rule():
     assert "Santa Claus Village" in at_home and "Hint 1" not in at_home
 
 
+def test_location_section_says_which_guesses_are_correct():
+    for location in ALL_ELF_TRAVEL_LOCATIONS:
+        section = build_elf_location_section(location, guessing_game_active=True)
+        assert location.accepted_guesses
+        for guess in location.accepted_guesses:
+            assert guess in section
+        assert "Judge the meaning, not the spelling" in section
+        assert "Do not say that the person guessed the place" in section
+    # The guess the Elf avatar wrongly rejected on 2026-12-23.
+    assert "Santa's Workshop" in SANTA_CLAUS_VILLAGE.accepted_guesses
+
+
 def test_location_section_is_empty_for_every_other_avatar():
     async def scenario():
         store = FakeStore()

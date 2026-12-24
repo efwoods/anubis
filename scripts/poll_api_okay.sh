@@ -2,4 +2,4 @@ until [ "$(curl -s -o /dev/null -w '%{http_code}' https://api.neuralnexus.site/o
   echo "$(date +%H:%M:%S) $(curl -sI https://api.neuralnexus.site/ok | awk 'NR==1')"
   sleep 5
 done
-echo "$(date +%H:%M:%S) 200 OK"
+echo "$(date +%H:%M:%S) 200 OK"c

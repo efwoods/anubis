@@ -397,3 +397,50 @@ async def test_the_list_marks_only_the_active_portrait_and_selectable_uploads(
     assert by_label["first.jpg"]["portrait_selectable"] is True
     assert by_label["first.jpg"]["parked_generated_media"] == 1
     assert by_label["old.jpg"]["portrait_selectable"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_image_kept_only_as_a_candidate_is_listed_served_and_selectable(
+    selection,
+):
+    """The place images of the Elf avatar have a candidate row and no Document."""
+    store = selection.store
+    store.rows[((CREATOR_ID, ASSISTANT_ID, "identity"), "row-first")] = (
+        _indexed_image_document("first.jpg", "key-first")
+    )
+    for key, filename, image in (
+        ("key-first", "first.jpg", FIRST_IMAGE),
+        ("elf_travel_petra", "elf_travel_petra.jpg", SECOND_IMAGE),
+    ):
+        await portrait_candidates.store_portrait_candidate(
+            store,
+            user_id=CREATOR_ID,
+            assistant_id=ASSISTANT_ID,
+            namespace_filename=key,
+            filename=filename,
+            image_data_uri=image,
+        )
+
+    listing = await webapp_module.list_avatar_documents(
+        assistant_id=ASSISTANT_ID, current_user=_current_user()
+    )
+    assert listing["uploaded_documents"] == ["elf_travel_petra.jpg", "first.jpg"]
+    place = listing["documents"][0]
+    assert place["portrait_selectable"] is True
+    assert place["portrait_candidate_id"] == "elf_travel_petra"
+
+    response = await webapp_module.get_avatar_portrait_candidate_image(
+        assistant_id=ASSISTANT_ID,
+        portrait_candidate_id="elf_travel_petra",
+        current_user=_current_user(),
+    )
+    assert (response.body, response.media_type) == (b"Second", "image/jpeg")
+    with pytest.raises(HTTPException) as refusal:
+        await webapp_module.get_avatar_portrait_candidate_image(
+            assistant_id=ASSISTANT_ID,
+            portrait_candidate_id="missing",
+            current_user=_current_user(),
+        )
+    assert refusal.value.status_code == 404
+
+    assert (await _select("elf_travel_petra.jpg"))["changed"] is True

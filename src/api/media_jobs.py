@@ -260,6 +260,13 @@ def add_event(job: MediaJob, payload: Dict[str, Any]) -> None:
     job._updated.set()
 
 
+MODEL_PROVIDER_CREDIT_EXHAUSTED_MESSAGE = (
+    "Nothing was added: the service's credit with the model provider is used up, "
+    "so the upload could not be read. Add credit to the model provider account, "
+    "then upload again."
+)
+
+
 def finish_job(
     job: MediaJob,
     *,
@@ -288,6 +295,8 @@ def finish_job(
     elif error is not None:
         job.status = "error"
         job.error = error
+        if result is not None:
+            job.result = result
     else:
         job.status = "completed"
         job.result = result
@@ -471,6 +480,7 @@ async def run_single_item_job(
         # bug stays fixed — the failed files are surfaced on the job result
         # rather than the upload reporting success unconditionally.
         failed_files: List[Dict[str, Any]] = []
+        stored_document_count = 0
         async for item in compiled.astream(
             {
                 "media_files": [media_file],
@@ -484,6 +494,12 @@ async def run_single_item_job(
             if not isinstance(item, tuple) or len(item) != 3:
                 continue
             _ns, mode, payload = item
+            if mode == "updates" and isinstance(payload, dict):
+                for node_update in payload.values():
+                    if isinstance(node_update, dict):
+                        failed_files.extend(
+                            node_update.get("failed_to_index_files") or []
+                        )
             if (
                 mode == "custom"
                 and isinstance(payload, dict)
@@ -536,6 +552,11 @@ async def run_single_item_job(
                     # rather than trusting it.
                     namespace_counts = payload.get("namespace_counts")
                     if isinstance(namespace_counts, dict):
+                        stored_document_count += sum(
+                            count
+                            for count in namespace_counts.values()
+                            if isinstance(count, int)
+                        )
                         quote_document_count = namespace_counts.get("quote", 0)
                         if isinstance(quote_document_count, int) and quote_document_count > 0:
                             child.indexed_quote_document_count += quote_document_count
@@ -567,7 +588,19 @@ async def run_single_item_job(
                 ).strip(),
             )
         elif item_errors and not indexed:
-            finish_job(child, error="; ".join(item_errors[:10]))
+            finish_job(child, error=_describe_item_errors(item_errors))
+        elif failed_files and not stored_document_count:
+            # The graph converted the item, and the store refused the documents.
+            finish_job(
+                child,
+                error="The documents could not be stored: "
+                + _describe_item_errors(
+                    [
+                        str(failed_file.get("error") or "indexing error")
+                        for failed_file in failed_files
+                    ]
+                ),
+            )
         else:
             finish_job(
                 child,
@@ -576,6 +609,7 @@ async def run_single_item_job(
                     "indexed": indexed,
                     "skipped": skipped,
                     "errors": item_errors or None,
+                    "failed_files": failed_files or None,
                     "rejected": items_not_indexed["rejected"] or None,
                     "needs_review": items_not_indexed["needs_review"] or None,
                     "filename": child.filename,
@@ -608,6 +642,18 @@ async def run_single_item_job(
     except Exception as exc:  # noqa: BLE001 - surface every failure via the child job
         logger.exception("Media item job %s failed: %s", child.job_id, exc)
         finish_job(child, error=str(exc))
+
+
+def _describe_item_errors(item_errors: List[str]) -> str:
+    """Join the distinct errors of one item, naming an empty vendor credit balance plainly."""
+    from src.anubis.utils.model import vendor_credit_is_exhausted
+
+    if any(
+        vendor_credit_is_exhausted(RuntimeError(item_error))
+        for item_error in item_errors
+    ):
+        return MODEL_PROVIDER_CREDIT_EXHAUSTED_MESSAGE
+    return "; ".join(list(dict.fromkeys(item_errors))[:10])
 
 
 async def _verify_facts_after_batch(
@@ -1039,8 +1085,23 @@ async def run_batch_media_job(
                 },
             )
         else:
+            # A batch in which every item failed is a failed batch. Reporting
+            # such a batch as completed made the web application show success
+            # for an upload that added nothing.
+            child_errors = [
+                child.error or "unknown" for child in children if child.status == "error"
+            ]
+            # A moderation refusal keeps the result's own moderation_violation report.
+            every_item_failed = (
+                bool(children)
+                and len(child_errors) == len(children)
+                and master.moderation_violation is None
+            )
             finish_job(
                 master,
+                error=(
+                    _describe_item_errors(child_errors) if every_item_failed else None
+                ),
                 result={
                     "items_total": len(children),
                     "items_completed": statuses.count("completed"),

@@ -1357,6 +1357,24 @@ async def _build_consciousness_system_message_update(
         runtime.store, creator_id, assistant_id, runtime.context
     )
 
+    # Elf travel: the one avatar named by ELF_TRAVEL_ASSISTANT_ID reads where
+    # the Elf avatar stands today and the hints of the guessing game, built
+    # from the travel state without a model call. The section replaces the
+    # ordinary place section, which would otherwise tell the Elf avatar only
+    # the pin. Every other avatar gets an empty string after one comparison of
+    # identifiers.
+    from src.anubis.utils.elf_travel.service import read_elf_location_section
+
+    elf_location_section = await read_elf_location_section(
+        runtime.store,
+        runtime.context,
+        creator_id=creator_id,
+        assistant_id=assistant_id,
+        visitor_user_id=user_id,
+    )
+    if elf_location_section:
+        assistant_place_section = elf_location_section
+
     populated_identity_template = prompt_builder.build_prompt(
         assistant_name=assistant_name,
         assistant_description=assistant_description,

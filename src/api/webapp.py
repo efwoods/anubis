@@ -1118,12 +1118,32 @@ def _iter_document_labels(
     yield the same quadruple; the caller de-dupes. ``reference_role`` is
     "reference_image", "reference_audio", or None — see _document_reference_role.
     ``is_reference_media`` is True for a consultable menu or other reference
-    item that is not identity."""
+    item that is not identity.
+
+    An image kept only as a portrait candidate has no Document of its own (the
+    place images of the Elf avatar are stored this way), so every candidate
+    whose key no Document carried is yielded last, under its filename."""
+    document_keys: set[str] = set()
+    portrait_candidate_labels: dict[str, str] = {}
     for item in store_items or []:
         value = getattr(item, "value", None)
         if value is None and isinstance(item, dict):
             value = item.get("value")
         if not isinstance(value, dict):
+            continue
+        item_namespace = getattr(item, "namespace", None)
+        if item_namespace is None and isinstance(item, dict):
+            item_namespace = item.get("namespace")
+        if (
+            isinstance(item_namespace, (list, tuple))
+            and len(item_namespace) >= 4
+            and item_namespace[2] == "portrait_candidate"
+            and value.get("image_data")
+        ):
+            candidate_key = str(item_namespace[3])
+            portrait_candidate_labels[candidate_key] = str(
+                value.get("filename") or candidate_key
+            )
             continue
         document = value.get("document")
         kwargs_blob = document.get("kwargs") if isinstance(document, dict) else None
@@ -1132,17 +1152,19 @@ def _iter_document_labels(
         )
         if not isinstance(metadata, dict):
             continue
-        item_namespace = getattr(item, "namespace", None)
-        if item_namespace is None and isinstance(item, dict):
-            item_namespace = item.get("namespace")
         label, key = _document_label_and_key(metadata)
         if label:
+            if key:
+                document_keys.add(key)
             yield (
                 label,
                 key,
                 _document_reference_role(metadata, item_namespace),
                 _is_consultable_reference_media(metadata),
             )
+    for candidate_key, candidate_label in portrait_candidate_labels.items():
+        if candidate_key not in document_keys:
+            yield candidate_label, candidate_key, None, False
 
 
 def _latest_ai_from_stream_update(payload: dict) -> AIMessage | None:
@@ -2930,6 +2952,17 @@ def _assistant_without_metadata(assistant: dict[str, Any]) -> dict[str, Any]:
 
     if adult_only_flag_of(assistant):
         stripped[ADULT_ONLY_METADATA_KEY] = True
+    # The Elf travel flag is public the same way: the browser of every visitor
+    # reads the flag to know that the avatar opens a new conversation with the
+    # guessing question. The flag names a feature, not a person.
+    from src.anubis.utils.elf_travel.service import ELF_TRAVEL_METADATA_KEY
+
+    metadata = assistant.get("metadata")
+    elf_travel_flag = (
+        metadata.get(ELF_TRAVEL_METADATA_KEY) if isinstance(metadata, dict) else None
+    )
+    if isinstance(elf_travel_flag, dict):
+        stripped[ELF_TRAVEL_METADATA_KEY] = elf_travel_flag
     return stripped
 
 
@@ -3343,6 +3376,25 @@ async def lifespan(app: FastAPI):
             app.state.browsing_sweeper_task = asyncio.create_task(
                 run_browsing_sweeper(app)
             )
+        # Elf travel: during December the one avatar named by
+        # ELF_TRAVEL_ASSISTANT_ID stands at a different wonder each day. The
+        # task applies the place on boot and at every transition of the travel
+        # clock (a timer over known times, not a poll; see elf_travel/service.py).
+        app.state.elf_travel_task = None
+        try:
+            from src.anubis.utils.elf_travel.schedule import elf_travel_settings
+
+            elf_settings = elf_travel_settings(app.state.context)
+            if elf_settings.enabled and elf_settings.assistant_id:
+                from src.anubis.utils.elf_travel.service import (
+                    run_elf_travel_scheduler,
+                )
+
+                app.state.elf_travel_task = asyncio.create_task(
+                    run_elf_travel_scheduler(app)
+                )
+        except Exception as elf_travel_error:  # noqa: BLE001 - startup must not fail
+            logger.error("Elf travel scheduler could not start: %s", elf_travel_error)
         logger.info("Application startup: lifecycle complete")
         yield
     finally:
@@ -3360,6 +3412,9 @@ async def lifespan(app: FastAPI):
                 await browsing_task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001 - shutdown
                 pass
+        elf_travel_task = getattr(app.state, "elf_travel_task", None)
+        if elf_travel_task is not None:
+            elf_travel_task.cancel()
         purge_task = getattr(app.state, "usage_analytics_purge_task", None)
         if purge_task is not None:
             purge_task.cancel()
@@ -11686,6 +11741,7 @@ async def message_avatar(
     )
 
     # Handle thread_id
+    thread_is_new_conversation = not thread_id
     if not thread_id:
         thread_id = str(uuid4())
         thread_metadata = {
@@ -11823,6 +11879,63 @@ async def message_avatar(
 
     # store = app.state.store
     graph = app.state.graph
+
+    # Elf travel: a person's own turn to the Elf avatar counts as talking to
+    # the Elf avatar today. When the browser showed the opening question
+    # before the first message of a new conversation, the opening question is
+    # written to the new thread ahead of the person's message, so the opening
+    # question survives a reload and the Elf avatar reads the question back as
+    # the Elf avatar's own words. Every other avatar skips the block after one
+    # comparison of identifiers.
+    if (
+        not ambient
+        and not evaluation
+        and not (turn_kind or "").strip()
+        and ambient_action_additional_kwargs is None
+    ):
+        try:
+            from src.anubis.utils.elf_travel.schedule import (
+                elf_travel_settings,
+                is_elf_travel_avatar,
+            )
+
+            if is_elf_travel_avatar(
+                elf_travel_settings(app.state.context), assistant_id
+            ):
+                from src.anubis.utils.elf_travel.service import (
+                    record_elf_travel_turn,
+                )
+
+                elf_travel_opening_message = await record_elf_travel_turn(
+                    app.state.store,
+                    app.state.context,
+                    visitor_user_id=str(user_id),
+                    assistant_id=assistant_id,
+                    thread_id=thread_id,
+                    thread_is_new=thread_is_new_conversation,
+                )
+                if elf_travel_opening_message:
+                    await graph.aupdate_state(
+                        config,
+                        {
+                            "messages": [
+                                AIMessage(
+                                    id=str(uuid4()),
+                                    content=elf_travel_opening_message,
+                                    additional_kwargs=additional_kwargs_with_created_at(
+                                        {"kind": "elf_travel_opening"}
+                                    ),
+                                )
+                            ]
+                        },
+                        as_node=STOPPED_REPLY_GRAPH_NODE,
+                    )
+        except Exception:  # noqa: BLE001 - the opening question never fails a turn
+            logger.warning(
+                "Could not record the Elf travel turn on thread %s",
+                thread_id,
+                exc_info=True,
+            )
 
     # Inline continuous-learning signals carried on the message itself. Best
     # effort: a failed store write must never cost the user the reply.
@@ -17185,6 +17298,46 @@ def _stored_document_metadata(document_json: Any) -> dict:
     return metadata if isinstance(metadata, dict) else {}
 
 
+@app.get("/avatar_portrait_candidate_image")
+async def get_avatar_portrait_candidate_image(
+    assistant_id: str,
+    portrait_candidate_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    """Return the bytes of one image kept for the avatar, for its settings row.
+
+    ``portrait_candidate_id`` is the value ``/list_avatar_documents`` reports
+    for the upload. Creator-only, like the list. No model call is made.
+    """
+    from src.anubis.utils.media_generation.portrait_candidates import (
+        read_portrait_candidate,
+    )
+
+    _assistant, user_id = await resolve_assistant_for_creator(
+        assistant_id,
+        current_user,
+        action_description="view the images of that avatar",
+    )
+    candidate = await read_portrait_candidate(
+        app.state.store,
+        user_id=user_id,
+        assistant_id=assistant_id,
+        namespace_filename=portrait_candidate_id,
+    )
+    header, _, payload = str((candidate or {}).get("image_data") or "").partition(",")
+    mime_type = header.removeprefix("data:").split(";")[0]
+    if not payload or not mime_type.startswith("image/"):
+        raise HTTPException(status_code=404, detail="That image was not kept.")
+    return Response(
+        content=base64.b64decode(payload),
+        media_type=mime_type,
+        headers={
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
 @app.post("/avatar_reference_image/select")
 async def select_avatar_reference_image(
     request: Request,
@@ -20222,6 +20375,11 @@ async def list_avatar_documents(
                 # portrait without the image being uploaded again.
                 "portrait_selectable": namespace_filename_by_label.get(label)
                 in selectable_namespace_filenames,
+                # Names the kept image for GET /avatar_portrait_candidate_image.
+                "portrait_candidate_id": namespace_filename_by_label.get(label)
+                if namespace_filename_by_label.get(label)
+                in selectable_namespace_filenames
+                else None,
                 "parked_generated_media": parked_media_count_for(label),
             }
             for label in uploaded_document_labels
@@ -20515,6 +20673,37 @@ async def _resolve_assistant_for_viewer(
     if not caller_is_creator and not is_public:
         raise HTTPException(status_code=404, detail="Unknown avatar.")
     return assistant, caller_is_creator
+
+
+@app.post("/avatar/{assistant_id}/elf_travel_opening")
+async def claim_avatar_elf_travel_opening(
+    assistant_id: str,
+    current_user: dict = Depends(get_current_user_or_anonymous_user),
+):
+    """Return the opening question of the Elf avatar, once per visitor per day.
+
+    The browser calls the route when the visitor first selects, or opens a new
+    conversation with, an avatar whose record carries the ``elf_travel`` flag. Returns
+    ``{"assistant_id", "opening_message": text | null}``. ``opening_message``
+    is null for every other avatar, outside December, and when the visitor has
+    already been greeted by the Elf avatar today.
+    No model call is made.
+    """
+    from src.anubis.utils.elf_travel.service import claim_elf_travel_opening
+
+    opening_message = None
+    try:
+        opening_message = await claim_elf_travel_opening(
+            app.state.store,
+            app.state.context,
+            visitor_user_id=str(current_user["identities"][0]["user_id"]),
+            assistant_id=assistant_id,
+        )
+    except Exception:  # noqa: BLE001 - the opening question is never worth an error
+        logger.warning("Could not claim the Elf travel opening", exc_info=True)
+    return JSONResponse(
+        {"assistant_id": assistant_id, "opening_message": opening_message}
+    )
 
 
 @app.get("/avatar/{assistant_id}/conversation_starters")
